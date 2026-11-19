@@ -56,7 +56,7 @@ Health check: `GET http://localhost:4000/api/v1/health` returns 200 when Postgre
 ## Checks (same as CI)
 
 ```bash
-pnpm ci   # prisma generate, build, typecheck, lint, test
+pnpm run ci   # prisma generate, build, typecheck, lint, test (`pnpm ci` is a pnpm built-in)
 ```
 
 ## Security rules already in place (B0)

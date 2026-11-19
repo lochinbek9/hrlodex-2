@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --env-file-if-exists=../../.env ./node_modules/next/dist/bin/next dev --port 3001",
+    "dev": "next dev --port 3001",
     "build": "next build",
-    "start": "node --env-file-if-exists=../../.env ./node_modules/next/dist/bin/next start --port 3001",
+    "start": "next start --port 3001",
     "typecheck": "next typegen && tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "test": "echo \"@hrlodex/hr-web: no tests yet\""

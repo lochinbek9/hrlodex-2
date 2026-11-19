@@ -28,7 +28,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Generate Prisma client, build, typecheck, lint, test
-        run: pnpm ci
+        run: pnpm run ci  # `pnpm ci` is a pnpm built-in (not implemented), not our script
 
       - name: Validate docker-compose file
         run: docker compose -f infra/docker/docker-compose.yml --env-file .env.example config --quiet
