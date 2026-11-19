@@ -1,0 +1,20 @@
+{
+  "name": "hrlodex-2",
+  "private": true,
+  "packageManager": "pnpm@10.30.3",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "pnpm -r --workspace-concurrency=1 run build",
+    "typecheck": "pnpm -r run typecheck",
+    "lint": "pnpm -r run lint",
+    "test": "pnpm -r run test",
+    "ci": "pnpm db:generate && pnpm build && pnpm typecheck && pnpm lint && pnpm test",
+    "db:generate": "pnpm --filter @hrlodex/db run generate",
+    "db:validate": "pnpm --filter @hrlodex/db run validate",
+    "infra:up": "docker compose -f infra/docker/docker-compose.yml --env-file .env up -d",
+    "infra:down": "docker compose -f infra/docker/docker-compose.yml --env-file .env down",
+    "infra:config": "docker compose -f infra/docker/docker-compose.yml --env-file .env.example config --quiet"
+  }
+}

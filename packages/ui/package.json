@@ -1,0 +1,33 @@
+{
+  "name": "@hrlodex/ui",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": ["*.css"],
+  "exports": {
+    "./button": "./src/components/button.tsx",
+    "./card": "./src/components/card.tsx",
+    "./utils": "./src/lib/utils.ts",
+    "./styles.css": "./src/styles.css"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "test": "echo \"@hrlodex/ui: no tests yet\""
+  },
+  "dependencies": {
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
+    "tailwind-merge": "3.7.0"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  },
+  "devDependencies": {
+    "@hrlodex/config": "workspace:*",
+    "@types/react": "19.3.0",
+    "eslint": "10.15.0",
+    "react": "19.3.1",
+    "typescript": "6.0.3"
+  }
+}

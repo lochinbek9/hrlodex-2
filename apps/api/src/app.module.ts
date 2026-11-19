@@ -1,0 +1,19 @@
+import { type DynamicModule, Module } from "@nestjs/common";
+import type { ApiEnv } from "@hrlodex/contracts";
+import { API_ENV } from "./config/env.js";
+import { DatabaseModule } from "./database/database.module.js";
+import { HealthModule } from "./health/health.module.js";
+import { RedisModule } from "./redis/redis.module.js";
+
+@Module({})
+export class AppModule {
+  static forRoot(env: ApiEnv): DynamicModule {
+    return {
+      module: AppModule,
+      global: true,
+      providers: [{ provide: API_ENV, useValue: env }],
+      exports: [API_ENV],
+      imports: [DatabaseModule, RedisModule, HealthModule],
+    };
+  }
+}
