@@ -10,6 +10,7 @@
     "typecheck": "pnpm -r run typecheck",
     "lint": "pnpm -r run lint",
     "test": "pnpm -r run test",
+    "test:int": "pnpm -r run test:int",
     "ci": "pnpm db:generate && pnpm build && pnpm typecheck && pnpm lint && pnpm test",
     "db:generate": "pnpm --filter @hrlodex/db run generate",
     "db:validate": "pnpm --filter @hrlodex/db run validate",

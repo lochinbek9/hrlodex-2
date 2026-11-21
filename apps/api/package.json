@@ -9,7 +9,8 @@
     "start": "node --env-file-if-exists=../../.env dist/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
-    "test": "vitest run"
+    "test": "vitest run src/",
+    "test:int": "vitest run test/ --no-file-parallelism"
   },
   "dependencies": {
     "@hrlodex/contracts": "workspace:*",
@@ -17,9 +18,11 @@
     "@nestjs/common": "12.5.1",
     "@nestjs/core": "12.5.1",
     "@nestjs/platform-express": "12.5.1",
+    "@node-rs/argon2": "2.2.2",
     "ioredis": "6.0.0",
     "reflect-metadata": "0.2.2",
-    "rxjs": "7.8.2"
+    "rxjs": "7.8.2",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@hrlodex/config": "workspace:*",

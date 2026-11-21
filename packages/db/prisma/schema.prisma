@@ -2,11 +2,14 @@
 //
 // Tenant isolation rules (see HRLODEX_2_IMPLEMENTATION_PLAN.md, 3.5.3):
 // - Global tables (no organization_id): User, CandidateAccount, Session, Organization.
-// - Every other table carries a required organization_id. Row Level Security
-//   (ENABLE + FORCE) is added in B1 as a SQL migration.
+// - Every other table carries a required organization_id and has Row Level Security
+//   (ENABLE + FORCE), see migration b1_auth_rls. Rows are visible only inside a
+//   transaction that set app.org_id (packages/db/src/tenant.ts).
 // - Required relations between tenant tables use composite keys (id, organization_id),
 //   so a row can never point at a row of another organization.
-// - Optional relations use a plain foreign key and are protected by RLS.
+// - Foreign-key checks bypass RLS, so a plain FK between tenant tables could point at another
+//   organization's row. Every tenant-to-tenant relation is therefore composite (id, organization_id);
+//   packages/db/test/rls.int.test.ts fails if a plain one appears.
 //
 // Connection URLs are not stored here (Prisma 7): see prisma.config.ts.
 
@@ -114,51 +117,55 @@ enum AiJobStatus {
 
 /// HR user. Belongs to organizations only through Membership.
 model User {
-  id           String    @id @default(uuid(7)) @db.Uuid
-  email        String    @unique
+  id           String   @id @default(uuid(7)) @db.Uuid
+  email        String   @unique
   /// argon2 hash. Null until the user sets a password (invited users).
-  passwordHash String?   @map("password_hash")
-  fullName     String    @map("full_name")
-  isActive     Boolean   @default(true) @map("is_active")
-  createdAt    DateTime  @default(now()) @map("created_at")
-  updatedAt    DateTime  @updatedAt @map("updated_at")
+  passwordHash String?  @map("password_hash")
+  fullName     String   @map("full_name")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
 
-  memberships  Membership[]
-  sessions     Session[]
+  memberships Membership[]
+  sessions    Session[]
 
   @@map("users")
 }
 
 /// Candidate login identity. Holds no application data and has no organization role.
 model CandidateAccount {
-  id           String    @id @default(uuid(7)) @db.Uuid
-  email        String    @unique
-  passwordHash String?   @map("password_hash")
-  locale       String    @default("uz-Latn")
-  isActive     Boolean   @default(true) @map("is_active")
-  createdAt    DateTime  @default(now()) @map("created_at")
-  updatedAt    DateTime  @updatedAt @map("updated_at")
+  id           String   @id @default(uuid(7)) @db.Uuid
+  email        String   @unique
+  passwordHash String?  @map("password_hash")
+  locale       String   @default("uz-Latn")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
 
-  candidates   Candidate[]
-  sessions     Session[]
+  candidates Candidate[]
+  sessions   Session[]
 
   @@map("candidate_accounts")
 }
 
-/// Server-side session. Exactly one of userId / candidateAccountId is set (CHECK constraint added in B1).
+/// Server-side session. HR sessions have userId, candidate sessions have candidateAccountId,
+/// never both (CHECK constraint sessions_owner_check in migration b1_auth_rls).
 model Session {
-  id                 String           @id @default(uuid(7)) @db.Uuid
-  audience           SessionAudience
-  userId             String?          @map("user_id") @db.Uuid
-  candidateAccountId String?          @map("candidate_account_id") @db.Uuid
+  id                   String          @id @default(uuid(7)) @db.Uuid
+  audience             SessionAudience
+  userId               String?         @map("user_id") @db.Uuid
+  candidateAccountId   String?         @map("candidate_account_id") @db.Uuid
+  /// HR only: organization the session works in. Membership is re-checked on every request.
+  activeOrganizationId String?         @map("active_organization_id") @db.Uuid
   /// SHA-256 of the session token. The raw token is only in the httpOnly cookie.
-  tokenHash          String           @unique @map("token_hash")
-  expiresAt          DateTime         @map("expires_at")
-  revokedAt          DateTime?        @map("revoked_at")
-  createdAt          DateTime         @default(now()) @map("created_at")
+  tokenHash            String          @unique @map("token_hash")
+  expiresAt            DateTime        @map("expires_at")
+  revokedAt            DateTime?       @map("revoked_at")
+  createdAt            DateTime        @default(now()) @map("created_at")
 
   user               User?             @relation(fields: [userId], references: [id], onDelete: Cascade)
   candidateAccount   CandidateAccount? @relation(fields: [candidateAccountId], references: [id], onDelete: Cascade)
+  activeOrganization Organization?     @relation(fields: [activeOrganizationId], references: [id], onDelete: SetNull)
 
   @@index([userId])
   @@index([candidateAccountId])
@@ -166,12 +173,13 @@ model Session {
 }
 
 model Organization {
-  id          String    @id @default(uuid(7)) @db.Uuid
-  name        String
-  isActive    Boolean   @default(true) @map("is_active")
-  createdAt   DateTime  @default(now()) @map("created_at")
-  updatedAt   DateTime  @updatedAt @map("updated_at")
+  id        String   @id @default(uuid(7)) @db.Uuid
+  name      String
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
 
+  sessions              Session[]
   memberships           Membership[]
   invitations           Invitation[]
   jobs                  Job[]
@@ -212,9 +220,9 @@ model Membership {
   role           MembershipRole
   createdAt      DateTime       @default(now()) @map("created_at")
 
-  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
-  interviews     InterviewParticipant[]
+  organization Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  interviews   InterviewParticipant[]
 
   @@unique([id, organizationId])
   @@unique([organizationId, userId])
@@ -230,10 +238,12 @@ model Invitation {
   tokenHash      String         @unique @map("token_hash")
   expiresAt      DateTime       @map("expires_at")
   acceptedAt     DateTime?      @map("accepted_at")
+  /// Set when an inviter withdraws the invitation; a revoked token can never be accepted.
+  revokedAt      DateTime?      @map("revoked_at")
   invitedById    String         @map("invited_by_id") @db.Uuid
   createdAt      DateTime       @default(now()) @map("created_at")
 
-  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@index([organizationId, email])
   @@map("invitations")
@@ -244,22 +254,22 @@ model Invitation {
 // ---------------------------------------------------------------------------
 
 model Job {
-  id             String         @id @default(uuid(7)) @db.Uuid
-  organizationId String         @map("organization_id") @db.Uuid
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
   title          String
   description    String
-  status         JobStatus      @default(DRAFT)
+  status         JobStatus @default(DRAFT)
   /// Incremented whenever requirements or their weights change. Results record the version they used.
-  version        Int            @default(1)
-  createdById    String         @map("created_by_id") @db.Uuid
-  createdAt      DateTime       @default(now()) @map("created_at")
-  updatedAt      DateTime       @updatedAt @map("updated_at")
+  version        Int       @default(1)
+  createdById    String    @map("created_by_id") @db.Uuid
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
 
-  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  requirements   JobRequirement[]
-  stages         PipelineStage[]
-  applications   Application[]
-  scorecards     Scorecard[]
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  requirements JobRequirement[]
+  stages       PipelineStage[]
+  applications Application[]
+  scorecards   Scorecard[]
 
   @@unique([id, organizationId])
   @@index([organizationId, status])
@@ -277,9 +287,9 @@ model JobRequirement {
   position       Int
   createdAt      DateTime        @default(now()) @map("created_at")
 
-  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  job            Job             @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  matchResults   MatchResult[]
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  job          Job           @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  matchResults MatchResult[]
 
   @@unique([id, organizationId])
   @@index([organizationId, jobId])
@@ -287,15 +297,15 @@ model JobRequirement {
 }
 
 model PipelineStage {
-  id             String         @id @default(uuid(7)) @db.Uuid
-  organizationId String         @map("organization_id") @db.Uuid
-  jobId          String         @map("job_id") @db.Uuid
+  id             String @id @default(uuid(7)) @db.Uuid
+  organizationId String @map("organization_id") @db.Uuid
+  jobId          String @map("job_id") @db.Uuid
   name           String
   position       Int
 
-  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  job            Job            @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  applications   Application[]
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  job          Job           @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  applications Application[]
 
   @@unique([id, organizationId])
   @@unique([jobId, position])
@@ -309,19 +319,19 @@ model PipelineStage {
 /// Candidate profile inside one organization. The same person in another
 /// organization is a different row; only candidateAccountId links them.
 model Candidate {
-  id                 String            @id @default(uuid(7)) @db.Uuid
-  organizationId     String            @map("organization_id") @db.Uuid
-  candidateAccountId String?           @map("candidate_account_id") @db.Uuid
-  fullName           String            @map("full_name")
+  id                 String   @id @default(uuid(7)) @db.Uuid
+  organizationId     String   @map("organization_id") @db.Uuid
+  candidateAccountId String?  @map("candidate_account_id") @db.Uuid
+  fullName           String   @map("full_name")
   email              String
   phone              String?
-  createdAt          DateTime          @default(now()) @map("created_at")
-  updatedAt          DateTime          @updatedAt @map("updated_at")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
 
-  organization       Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  candidateAccount   CandidateAccount? @relation(fields: [candidateAccountId], references: [id], onDelete: SetNull)
-  applications       Application[]
-  consents           Consent[]
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  candidateAccount CandidateAccount? @relation(fields: [candidateAccountId], references: [id], onDelete: SetNull)
+  applications     Application[]
+  consents         Consent[]
 
   @@unique([id, organizationId])
   @@unique([organizationId, email])
@@ -339,10 +349,10 @@ model Application {
   createdAt      DateTime          @default(now()) @map("created_at")
   updatedAt      DateTime          @updatedAt @map("updated_at")
 
-  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  candidate      Candidate         @relation(fields: [candidateId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  job            Job               @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  stage          PipelineStage     @relation(fields: [stageId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  candidate      Candidate      @relation(fields: [candidateId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  job            Job            @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  stage          PipelineStage  @relation(fields: [stageId, organizationId], references: [id, organizationId], onDelete: Restrict)
   stageChanges   StageChange[]
   notes          Note[]
   cvDocument     CvDocument?
@@ -358,16 +368,16 @@ model Application {
 }
 
 model StageChange {
-  id             String        @id @default(uuid(7)) @db.Uuid
-  organizationId String        @map("organization_id") @db.Uuid
-  applicationId  String        @map("application_id") @db.Uuid
-  fromStageId    String?       @map("from_stage_id") @db.Uuid
-  toStageId      String        @map("to_stage_id") @db.Uuid
-  changedById    String        @map("changed_by_id") @db.Uuid
-  createdAt      DateTime      @default(now()) @map("created_at")
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  applicationId  String   @map("application_id") @db.Uuid
+  fromStageId    String?  @map("from_stage_id") @db.Uuid
+  toStageId      String   @map("to_stage_id") @db.Uuid
+  changedById    String   @map("changed_by_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at")
 
-  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application    Application   @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application  Application  @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
 
   @@index([organizationId, applicationId])
   @@map("stage_changes")
@@ -375,15 +385,15 @@ model StageChange {
 
 /// Internal HR note. Never returned by Candidate Portal endpoints.
 model Note {
-  id             String        @id @default(uuid(7)) @db.Uuid
-  organizationId String        @map("organization_id") @db.Uuid
-  applicationId  String        @map("application_id") @db.Uuid
-  authorId       String        @map("author_id") @db.Uuid
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  applicationId  String   @map("application_id") @db.Uuid
+  authorId       String   @map("author_id") @db.Uuid
   body           String
-  createdAt      DateTime      @default(now()) @map("created_at")
+  createdAt      DateTime @default(now()) @map("created_at")
 
-  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application    Application   @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application  Application  @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
 
   @@index([organizationId, applicationId])
   @@map("notes")
@@ -395,60 +405,60 @@ model Note {
 
 /// Object in private storage. storageKey always starts with "org/{organizationId}/".
 model FileObject {
-  id                       String        @id @default(uuid(7)) @db.Uuid
-  organizationId           String        @map("organization_id") @db.Uuid
-  kind                     FileKind
-  storageKey               String        @unique @map("storage_key")
-  mimeType                 String        @map("mime_type")
-  sizeBytes                BigInt        @map("size_bytes")
-  sha256                   String
-  uploadedByUserId         String?       @map("uploaded_by_user_id") @db.Uuid
-  uploadedByCandidateAccountId String?   @map("uploaded_by_candidate_account_id") @db.Uuid
-  createdAt                DateTime      @default(now()) @map("created_at")
+  id                           String   @id @default(uuid(7)) @db.Uuid
+  organizationId               String   @map("organization_id") @db.Uuid
+  kind                         FileKind
+  storageKey                   String   @unique @map("storage_key")
+  mimeType                     String   @map("mime_type")
+  sizeBytes                    BigInt   @map("size_bytes")
+  sha256                       String
+  uploadedByUserId             String?  @map("uploaded_by_user_id") @db.Uuid
+  uploadedByCandidateAccountId String?  @map("uploaded_by_candidate_account_id") @db.Uuid
+  createdAt                    DateTime @default(now()) @map("created_at")
 
-  organization             Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  cvDocuments              CvDocument[]
-  recordings               Recording[]
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  cvDocuments  CvDocument[]
+  recordings   Recording[]
 
   @@unique([id, organizationId])
   @@map("files")
 }
 
 model CvDocument {
-  id             String        @id @default(uuid(7)) @db.Uuid
-  organizationId String        @map("organization_id") @db.Uuid
-  applicationId  String        @unique @map("application_id") @db.Uuid
-  fileId         String        @map("file_id") @db.Uuid
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  applicationId  String   @unique @map("application_id") @db.Uuid
+  fileId         String   @map("file_id") @db.Uuid
   /// Original extracted text. Never modified; normalized copies are computed on the fly.
-  extractedText  String?       @map("extracted_text")
+  extractedText  String?  @map("extracted_text")
   /// Structured profile produced by AI, with a source for every field.
   profile        Json?
-  createdAt      DateTime      @default(now()) @map("created_at")
-  updatedAt      DateTime      @updatedAt @map("updated_at")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
 
-  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application    Application   @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  file           FileObject    @relation(fields: [fileId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application  Application  @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  file         FileObject   @relation(fields: [fileId, organizationId], references: [id, organizationId], onDelete: Restrict)
 
   @@unique([applicationId, organizationId])
   @@map("cv_documents")
 }
 
 model MatchResult {
-  id             String          @id @default(uuid(7)) @db.Uuid
-  organizationId String          @map("organization_id") @db.Uuid
-  applicationId  String          @map("application_id") @db.Uuid
-  requirementId  String          @map("requirement_id") @db.Uuid
+  id             String      @id @default(uuid(7)) @db.Uuid
+  organizationId String      @map("organization_id") @db.Uuid
+  applicationId  String      @map("application_id") @db.Uuid
+  requirementId  String      @map("requirement_id") @db.Uuid
   status         MatchStatus
   /// Verbatim quote from the CV. Required for MATCH and NO_MATCH, verified server-side.
-  evidenceQuote  String?         @map("evidence_quote")
+  evidenceQuote  String?     @map("evidence_quote")
   model          String
-  promptVersion  String          @map("prompt_version")
-  createdAt      DateTime        @default(now()) @map("created_at")
+  promptVersion  String      @map("prompt_version")
+  createdAt      DateTime    @default(now()) @map("created_at")
 
-  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application    Application     @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  requirement    JobRequirement  @relation(fields: [requirementId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application  Application    @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  requirement  JobRequirement @relation(fields: [requirementId, organizationId], references: [id, organizationId], onDelete: Cascade)
 
   @@index([organizationId, applicationId])
   @@map("match_results")
@@ -456,19 +466,19 @@ model MatchResult {
 
 /// Computed by the server (plan 1.1), never by AI.
 model MatchSummary {
-  id               String        @id @default(uuid(7)) @db.Uuid
-  organizationId   String        @map("organization_id") @db.Uuid
-  applicationId    String        @map("application_id") @db.Uuid
-  jobVersion       Int           @map("job_version")
+  id                String   @id @default(uuid(7)) @db.Uuid
+  organizationId    String   @map("organization_id") @db.Uuid
+  applicationId     String   @map("application_id") @db.Uuid
+  jobVersion        Int      @map("job_version")
   /// 0..1. Null when the summary could not be computed.
-  matchRatio       Decimal?      @map("match_ratio") @db.Decimal(5, 4)
+  matchRatio        Decimal? @map("match_ratio") @db.Decimal(5, 4)
   /// Share of total requirement weight that has a determined status, 0..1.
-  coverage         Decimal       @db.Decimal(5, 4)
-  notComputedReason String?      @map("not_computed_reason")
-  createdAt        DateTime      @default(now()) @map("created_at")
+  coverage          Decimal  @db.Decimal(5, 4)
+  notComputedReason String?  @map("not_computed_reason")
+  createdAt         DateTime @default(now()) @map("created_at")
 
-  organization     Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application      Application   @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application  Application  @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
 
   @@index([organizationId, applicationId])
   @@map("match_summaries")
@@ -480,24 +490,24 @@ model MatchSummary {
 
 /// Append-only. Withdrawal sets withdrawnAt; rows are never edited otherwise.
 model Consent {
-  id             String        @id @default(uuid(7)) @db.Uuid
-  organizationId String        @map("organization_id") @db.Uuid
-  candidateId    String        @map("candidate_id") @db.Uuid
+  id             String       @id @default(uuid(7)) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  candidateId    String       @map("candidate_id") @db.Uuid
   type           ConsentType
   scope          ConsentScope
   /// Set when scope = CV.
-  applicationId  String?       @map("application_id") @db.Uuid
+  applicationId  String?      @map("application_id") @db.Uuid
   /// Set when scope = INTERVIEW.
-  interviewId    String?       @map("interview_id") @db.Uuid
-  textVersion    String        @map("text_version")
+  interviewId    String?      @map("interview_id") @db.Uuid
+  textVersion    String       @map("text_version")
   locale         String
-  givenAt        DateTime      @default(now()) @map("given_at")
-  withdrawnAt    DateTime?     @map("withdrawn_at")
+  givenAt        DateTime     @default(now()) @map("given_at")
+  withdrawnAt    DateTime?    @map("withdrawn_at")
 
-  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  candidate      Candidate     @relation(fields: [candidateId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  application    Application?  @relation(fields: [applicationId], references: [id], onDelete: Cascade)
-  interview      Interview?    @relation(fields: [interviewId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  candidate    Candidate    @relation(fields: [candidateId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  application  Application? @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  interview    Interview?   @relation(fields: [interviewId, organizationId], references: [id, organizationId], onDelete: Cascade)
 
   @@index([organizationId, candidateId])
   @@index([interviewId])
@@ -510,18 +520,18 @@ model Consent {
 // ---------------------------------------------------------------------------
 
 model Scorecard {
-  id             String               @id @default(uuid(7)) @db.Uuid
-  organizationId String               @map("organization_id") @db.Uuid
-  jobId          String               @map("job_id") @db.Uuid
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  jobId          String   @map("job_id") @db.Uuid
   name           String
-  version        Int                  @default(1)
-  createdAt      DateTime             @default(now()) @map("created_at")
+  version        Int      @default(1)
+  createdAt      DateTime @default(now()) @map("created_at")
 
-  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  job            Job                  @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  criteria       ScorecardCriterion[]
-  interviews     Interview[]
-  reports        InterviewReport[]
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  job          Job                  @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  criteria     ScorecardCriterion[]
+  interviews   Interview[]
+  reports      InterviewReport[]
 
   @@unique([id, organizationId])
   @@unique([jobId, version])
@@ -529,20 +539,20 @@ model Scorecard {
 }
 
 model ScorecardCriterion {
-  id             String        @id @default(uuid(7)) @db.Uuid
-  organizationId String        @map("organization_id") @db.Uuid
-  scorecardId    String        @map("scorecard_id") @db.Uuid
+  id             String  @id @default(uuid(7)) @db.Uuid
+  organizationId String  @map("organization_id") @db.Uuid
+  scorecardId    String  @map("scorecard_id") @db.Uuid
   name           String
   description    String?
   /// Set only by HR. AI output never contains or changes weights.
-  weight         Int           @default(1)
-  scaleMin       Int           @default(1) @map("scale_min")
-  scaleMax       Int           @default(5) @map("scale_max")
+  weight         Int     @default(1)
+  scaleMin       Int     @default(1) @map("scale_min")
+  scaleMax       Int     @default(5) @map("scale_max")
   position       Int
 
-  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  scorecard      Scorecard     @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  scores         ReportScore[]
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  scorecard    Scorecard     @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  scores       ReportScore[]
 
   @@unique([id, organizationId])
   @@map("scorecard_criteria")
@@ -559,13 +569,13 @@ model Interview {
   createdAt        DateTime        @default(now()) @map("created_at")
   updatedAt        DateTime        @updatedAt @map("updated_at")
 
-  organization     Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application      Application     @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  scorecard        Scorecard       @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Restrict)
-  participants     InterviewParticipant[]
-  recordings       Recording[]
-  reports          InterviewReport[]
-  consents         Consent[]
+  organization Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application  Application            @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  scorecard    Scorecard              @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  participants InterviewParticipant[]
+  recordings   Recording[]
+  reports      InterviewReport[]
+  consents     Consent[]
 
   @@unique([id, organizationId])
   @@index([organizationId, applicationId])
@@ -573,14 +583,14 @@ model Interview {
 }
 
 model InterviewParticipant {
-  id             String        @id @default(uuid(7)) @db.Uuid
-  organizationId String        @map("organization_id") @db.Uuid
-  interviewId    String        @map("interview_id") @db.Uuid
-  membershipId   String        @map("membership_id") @db.Uuid
+  id             String @id @default(uuid(7)) @db.Uuid
+  organizationId String @map("organization_id") @db.Uuid
+  interviewId    String @map("interview_id") @db.Uuid
+  membershipId   String @map("membership_id") @db.Uuid
 
-  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  interview      Interview     @relation(fields: [interviewId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  membership     Membership    @relation(fields: [membershipId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  interview    Interview    @relation(fields: [interviewId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  membership   Membership   @relation(fields: [membershipId, organizationId], references: [id, organizationId], onDelete: Cascade)
 
   @@unique([interviewId, membershipId])
   @@map("interview_participants")
@@ -588,16 +598,16 @@ model InterviewParticipant {
 
 /// Pre-recorded audio or video file uploaded after RECORDING_CONSENT (plan 3.5.2).
 model Recording {
-  id             String        @id @default(uuid(7)) @db.Uuid
-  organizationId String        @map("organization_id") @db.Uuid
-  interviewId    String        @map("interview_id") @db.Uuid
-  fileId         String        @map("file_id") @db.Uuid
-  createdAt      DateTime      @default(now()) @map("created_at")
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  interviewId    String   @map("interview_id") @db.Uuid
+  fileId         String   @map("file_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at")
 
-  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  interview      Interview     @relation(fields: [interviewId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  file           FileObject    @relation(fields: [fileId, organizationId], references: [id, organizationId], onDelete: Restrict)
-  transcripts    Transcript[]
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  interview    Interview    @relation(fields: [interviewId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  file         FileObject   @relation(fields: [fileId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  transcripts  Transcript[]
 
   @@unique([id, organizationId])
   @@map("recordings")
@@ -605,18 +615,18 @@ model Recording {
 
 /// Version 1 is the original STT output and is never modified. Edits create new versions.
 model Transcript {
-  id             String              @id @default(uuid(7)) @db.Uuid
-  organizationId String              @map("organization_id") @db.Uuid
-  recordingId    String              @map("recording_id") @db.Uuid
+  id             String         @id @default(uuid(7)) @db.Uuid
+  organizationId String         @map("organization_id") @db.Uuid
+  recordingId    String         @map("recording_id") @db.Uuid
   version        Int
   kind           TranscriptKind
-  editedById     String?             @map("edited_by_id") @db.Uuid
-  createdAt      DateTime            @default(now()) @map("created_at")
+  editedById     String?        @map("edited_by_id") @db.Uuid
+  createdAt      DateTime       @default(now()) @map("created_at")
 
-  organization   Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  recording      Recording           @relation(fields: [recordingId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  segments       TranscriptSegment[]
-  reports        InterviewReport[]
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  recording    Recording           @relation(fields: [recordingId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  segments     TranscriptSegment[]
+  reports      InterviewReport[]
 
   @@unique([id, organizationId])
   @@unique([recordingId, version])
@@ -624,18 +634,18 @@ model Transcript {
 }
 
 model TranscriptSegment {
-  id             String        @id @default(uuid(7)) @db.Uuid
-  organizationId String        @map("organization_id") @db.Uuid
-  transcriptId   String        @map("transcript_id") @db.Uuid
+  id             String  @id @default(uuid(7)) @db.Uuid
+  organizationId String  @map("organization_id") @db.Uuid
+  transcriptId   String  @map("transcript_id") @db.Uuid
   position       Int
-  startMs        Int           @map("start_ms")
-  endMs          Int           @map("end_ms")
+  startMs        Int     @map("start_ms")
+  endMs          Int     @map("end_ms")
   speaker        String?
   text           String
 
-  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  transcript     Transcript    @relation(fields: [transcriptId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  scores         ReportScore[]
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  transcript   Transcript    @relation(fields: [transcriptId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  scores       ReportScore[]
 
   @@unique([id, organizationId])
   @@unique([transcriptId, position])
@@ -643,24 +653,24 @@ model TranscriptSegment {
 }
 
 model InterviewReport {
-  id                String        @id @default(uuid(7)) @db.Uuid
-  organizationId    String        @map("organization_id") @db.Uuid
-  interviewId       String        @map("interview_id") @db.Uuid
-  transcriptId      String        @map("transcript_id") @db.Uuid
-  scorecardId       String        @map("scorecard_id") @db.Uuid
-  status            ReportStatus  @default(PENDING)
+  id                String       @id @default(uuid(7)) @db.Uuid
+  organizationId    String       @map("organization_id") @db.Uuid
+  interviewId       String       @map("interview_id") @db.Uuid
+  transcriptId      String       @map("transcript_id") @db.Uuid
+  scorecardId       String       @map("scorecard_id") @db.Uuid
+  status            ReportStatus @default(PENDING)
   /// Weighted mean on the scorecard scale, computed by the server (plan 1.1). Null when not computed.
-  overallScore      Decimal?      @map("overall_score") @db.Decimal(6, 3)
-  notComputedReason String?       @map("not_computed_reason")
+  overallScore      Decimal?     @map("overall_score") @db.Decimal(6, 3)
+  notComputedReason String?      @map("not_computed_reason")
   model             String
-  promptVersion     String        @map("prompt_version")
-  createdAt         DateTime      @default(now()) @map("created_at")
+  promptVersion     String       @map("prompt_version")
+  createdAt         DateTime     @default(now()) @map("created_at")
 
-  organization      Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  interview         Interview     @relation(fields: [interviewId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  transcript        Transcript    @relation(fields: [transcriptId, organizationId], references: [id, organizationId], onDelete: Restrict)
-  scorecard         Scorecard     @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Restrict)
-  scores            ReportScore[]
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  interview    Interview     @relation(fields: [interviewId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  transcript   Transcript    @relation(fields: [transcriptId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  scorecard    Scorecard     @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  scores       ReportScore[]
 
   @@unique([id, organizationId])
   @@index([organizationId, interviewId])
@@ -669,22 +679,22 @@ model InterviewReport {
 
 /// One per scorecard criterion. score is null when evidence is insufficient.
 model ReportScore {
-  id                   String              @id @default(uuid(7)) @db.Uuid
-  organizationId       String              @map("organization_id") @db.Uuid
-  reportId             String              @map("report_id") @db.Uuid
-  criterionId          String              @map("criterion_id") @db.Uuid
+  id                   String  @id @default(uuid(7)) @db.Uuid
+  organizationId       String  @map("organization_id") @db.Uuid
+  reportId             String  @map("report_id") @db.Uuid
+  criterionId          String  @map("criterion_id") @db.Uuid
   score                Int?
-  insufficientEvidence Boolean             @default(false) @map("insufficient_evidence")
+  insufficientEvidence Boolean @default(false) @map("insufficient_evidence")
   /// Evidence segment of the transcript version the report was built from.
-  segmentId            String?             @map("segment_id") @db.Uuid
-  evidenceQuote        String?             @map("evidence_quote")
-  evidenceStartMs      Int?                @map("evidence_start_ms")
-  evidenceEndMs        Int?                @map("evidence_end_ms")
+  segmentId            String? @map("segment_id") @db.Uuid
+  evidenceQuote        String? @map("evidence_quote")
+  evidenceStartMs      Int?    @map("evidence_start_ms")
+  evidenceEndMs        Int?    @map("evidence_end_ms")
 
-  organization         Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  report               InterviewReport     @relation(fields: [reportId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  criterion            ScorecardCriterion  @relation(fields: [criterionId, organizationId], references: [id, organizationId], onDelete: Restrict)
-  segment              TranscriptSegment?  @relation(fields: [segmentId], references: [id], onDelete: Restrict)
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  report       InterviewReport    @relation(fields: [reportId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  criterion    ScorecardCriterion @relation(fields: [criterionId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  segment      TranscriptSegment? @relation(fields: [segmentId, organizationId], references: [id, organizationId], onDelete: Restrict)
 
   @@unique([reportId, criterionId])
   @@map("report_scores")
@@ -695,22 +705,22 @@ model ReportScore {
 // ---------------------------------------------------------------------------
 
 model AiJob {
-  id             String        @id @default(uuid(7)) @db.Uuid
-  organizationId String        @map("organization_id") @db.Uuid
+  id             String      @id @default(uuid(7)) @db.Uuid
+  organizationId String      @map("organization_id") @db.Uuid
   type           AiJobType
-  status         AiJobStatus   @default(QUEUED)
+  status         AiJobStatus @default(QUEUED)
   /// Id of the resource the job works on (application, recording or interview), checked against the organization by the worker.
-  resourceId     String        @map("resource_id") @db.Uuid
-  attempts       Int           @default(0)
-  lastErrorCode  String?       @map("last_error_code")
+  resourceId     String      @map("resource_id") @db.Uuid
+  attempts       Int         @default(0)
+  lastErrorCode  String?     @map("last_error_code")
   /// Estimated provider cost in micro-units of USD.
-  costMicros     BigInt?       @map("cost_micros")
+  costMicros     BigInt?     @map("cost_micros")
   model          String?
-  promptVersion  String?       @map("prompt_version")
-  createdAt      DateTime      @default(now()) @map("created_at")
-  updatedAt      DateTime      @updatedAt @map("updated_at")
+  promptVersion  String?     @map("prompt_version")
+  createdAt      DateTime    @default(now()) @map("created_at")
+  updatedAt      DateTime    @updatedAt @map("updated_at")
 
-  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@index([organizationId, type, status])
   @@map("ai_jobs")
@@ -718,18 +728,18 @@ model AiJob {
 
 /// Append-only (UPDATE/DELETE revoked from the app role in B1).
 model AuditLog {
-  id                       String        @id @default(uuid(7)) @db.Uuid
-  organizationId           String        @map("organization_id") @db.Uuid
-  actorUserId              String?       @map("actor_user_id") @db.Uuid
-  actorCandidateAccountId  String?       @map("actor_candidate_account_id") @db.Uuid
-  action                   String
-  resourceType             String        @map("resource_type")
-  resourceId               String?       @map("resource_id") @db.Uuid
-  result                   String
-  metadata                 Json?
-  createdAt                DateTime      @default(now()) @map("created_at")
+  id                      String   @id @default(uuid(7)) @db.Uuid
+  organizationId          String   @map("organization_id") @db.Uuid
+  actorUserId             String?  @map("actor_user_id") @db.Uuid
+  actorCandidateAccountId String?  @map("actor_candidate_account_id") @db.Uuid
+  action                  String
+  resourceType            String   @map("resource_type")
+  resourceId              String?  @map("resource_id") @db.Uuid
+  result                  String
+  metadata                Json?
+  createdAt               DateTime @default(now()) @map("created_at")
 
-  organization             Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
 
   @@index([organizationId, createdAt])
   @@map("audit_logs")

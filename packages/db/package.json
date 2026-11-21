@@ -15,8 +15,10 @@
     "build": "prisma generate && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
-    "test": "echo \"@hrlodex/db: no unit tests yet (RLS integration tests come in B1)\"",
+    "test": "echo \"@hrlodex/db: unit tests none; RLS tests run with test:int\"",
+    "test:int": "vitest run test/",
     "migrate:dev": "prisma migrate dev",
+    "migrate:deploy": "prisma migrate deploy",
     "seed": "prisma db seed"
   },
   "dependencies": {
@@ -29,6 +31,7 @@
     "eslint": "10.15.0",
     "prisma": "7.10.1",
     "tsx": "4.23.15",
-    "typescript": "6.0.3"
+    "typescript": "6.0.3",
+    "vitest": "5.1.1"
   }
 }

@@ -1,5 +1,7 @@
 import { type DynamicModule, Module } from "@nestjs/common";
 import type { ApiEnv } from "@hrlodex/contracts";
+import { AuditModule } from "./audit/audit.module.js";
+import { AuthModule } from "./auth/auth.module.js";
 import { API_ENV } from "./config/env.js";
 import { DatabaseModule } from "./database/database.module.js";
 import { HealthModule } from "./health/health.module.js";
@@ -13,7 +15,7 @@ export class AppModule {
       global: true,
       providers: [{ provide: API_ENV, useValue: env }],
       exports: [API_ENV],
-      imports: [DatabaseModule, RedisModule, HealthModule],
+      imports: [DatabaseModule, RedisModule, AuditModule, HealthModule, AuthModule],
     };
   }
 }

@@ -1,0 +1,99 @@
+/**
+ * Browser-side API client. The session lives in an HttpOnly cookie set by the API, so this code
+ * never sees or stores a token; it only sends requests with `credentials: "include"`.
+ */
+export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000/api/v1";
+
+export type ApiResult<T> = { ok: true; status: number; data: T } | { ok: false; status: number; error: ApiError };
+
+export interface ApiError {
+  /** Message for the user, in Uzbek. */
+  message: string;
+  /** Field-level messages from validation errors, keyed by field name. */
+  fields: Record<string, string>;
+}
+
+export type ApiContext = "login" | "register" | "invite" | "default";
+
+interface ErrorBody {
+  message?: unknown;
+  issues?: { path?: unknown; message?: unknown }[];
+  retryAfterSeconds?: unknown;
+}
+
+const FIELD_MESSAGES: Record<string, string> = {
+  email: "Email manzil noto'g'ri.",
+  password: "Parol kamida 10 ta belgidan iborat bo'lishi kerak.",
+  fullName: "Ismingizni kiriting.",
+  organizationName: "Tashkilot nomini kiriting.",
+};
+
+/** Maps an API error response to a user-facing message. Never echoes server internals. */
+export function describeApiError(status: number, body: unknown, context: ApiContext = "default"): ApiError {
+  const parsed = (typeof body === "object" && body !== null ? body : {}) as ErrorBody;
+  const fields: Record<string, string> = {};
+  if (status === 400 && Array.isArray(parsed.issues)) {
+    for (const issue of parsed.issues) {
+      const field = typeof issue.path === "string" ? issue.path : "";
+      if (field && !fields[field]) {
+        fields[field] = FIELD_MESSAGES[field] ?? "Qiymat noto'g'ri.";
+      }
+    }
+  }
+  if (status === 0) return { message: "Serverga ulanib bo'lmadi. Internet yoki API holatini tekshiring.", fields };
+  if (status === 400) {
+    if (context === "invite" && Object.keys(fields).length === 0) {
+      return { message: "Taklif yaroqsiz yoki muddati o'tgan. Taklif yuborgan odamdan yangi havola so'rang.", fields };
+    }
+    return { message: "Ma'lumotlarni tekshiring.", fields };
+  }
+  if (status === 401) {
+    if (context === "invite") return { message: "Bu email bilan akkaunt bor. Avval tizimga kiring.", fields };
+    return { message: context === "login" ? "Email yoki parol noto'g'ri." : "Tizimga qayta kiring.", fields };
+  }
+  if (status === 403) {
+    return { message: context === "invite" ? "Bu taklif boshqa email uchun yuborilgan." : "Bu amal uchun ruxsat yo'q.", fields };
+  }
+  if (status === 404) return { message: "Topilmadi.", fields };
+  if (status === 409) {
+    if (context === "invite") return { message: "Siz allaqachon a'zosiz yoki bu email bilan akkaunt yaratilgan. Kiring va qayta urinib ko'ring.", fields };
+    return { message: context === "register" ? "Bu email bilan akkaunt allaqachon mavjud." : "Ziddiyat: bu yozuv allaqachon mavjud.", fields };
+  }
+  if (status === 429) {
+    const minutes = typeof parsed.retryAfterSeconds === "number" ? Math.max(1, Math.ceil(parsed.retryAfterSeconds / 60)) : null;
+    return {
+      message: minutes ? `Juda ko'p urinish. ${minutes} daqiqadan keyin qayta urinib ko'ring.` : "Juda ko'p urinish. Keyinroq qayta urinib ko'ring.",
+      fields,
+    };
+  }
+  return { message: "Kutilmagan xato. Keyinroq qayta urinib ko'ring.", fields };
+}
+
+export async function apiRequest<T>(
+  path: string,
+  options: { method?: string; body?: unknown; context?: ApiContext } = {},
+): Promise<ApiResult<T>> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_URL}${path}`, {
+      method: options.method ?? "GET",
+      credentials: "include",
+      headers: options.body === undefined ? undefined : { "content-type": "application/json" },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      cache: "no-store",
+    });
+  } catch {
+    return { ok: false, status: 0, error: describeApiError(0, null, options.context) };
+  }
+  const text = await response.text();
+  let body: unknown;
+  try {
+    body = text ? JSON.parse(text) : undefined;
+  } catch {
+    body = undefined;
+  }
+  if (response.ok) {
+    return { ok: true, status: response.status, data: body as T };
+  }
+  return { ok: false, status: response.status, error: describeApiError(response.status, body, options.context) };
+}
