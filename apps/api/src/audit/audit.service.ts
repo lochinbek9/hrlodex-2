@@ -8,7 +8,9 @@ export type AuditAction =
   | "org.create"
   | "org.switch"
   | "invitation.create"
-  | "invitation.accept";
+  | "invitation.accept"
+  | "member.role_change"
+  | "member.remove";
 
 export type AuditResult = "success" | "denied" | "failure";
 export type AuditMetadata = Record<string, string | number | boolean | null>;
