@@ -1,11 +1,13 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Post, Req, Res } from "@nestjs/common";
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Post, Req, Res } from "@nestjs/common";
 import {
   type AcceptInvitationRequest,
   type CreateInvitationRequest,
+  type InvitationIdParams,
   type InvitationPreview,
   type MeResponse,
   type PreviewInvitationRequest,
   acceptInvitationRequestSchema,
+  invitationIdParamsSchema,
   previewInvitationRequestSchema,
   type CreateInvitationResponse,
   type InvitationSummary,
@@ -72,5 +74,15 @@ export class InvitationsController {
   @Get()
   list(@CurrentAuth() auth: AuthContext): Promise<InvitationSummary[]> {
     return this.invitations.listPending(requireOrganization(auth));
+  }
+
+  @RequirePermission("members.invite")
+  @Delete(":id")
+  @HttpCode(HttpStatus.NO_CONTENT)
+  revoke(
+    @CurrentAuth() auth: AuthContext,
+    @Param(new ZodValidationPipe(invitationIdParamsSchema)) params: InvitationIdParams,
+  ): Promise<void> {
+    return this.invitations.revoke(requireOrganization(auth), params.id);
   }
 }

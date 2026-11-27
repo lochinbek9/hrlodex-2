@@ -55,6 +55,13 @@ export const createInvitationRequestSchema = z.object({
 });
 export type CreateInvitationRequest = z.infer<typeof createInvitationRequestSchema>;
 
+export const invitationIdSchema = z.uuid();
+
+export const invitationIdParamsSchema = z.object({
+  id: invitationIdSchema,
+});
+export type InvitationIdParams = z.infer<typeof invitationIdParamsSchema>;
+
 /** Pending invitation as listed to members with members.invite. Never contains the token. */
 export interface InvitationSummary {
   id: string;

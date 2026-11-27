@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loginRequestSchema, registerRequestSchema } from "./auth.js";
+import { invitationIdParamsSchema, loginRequestSchema, registerRequestSchema } from "./auth.js";
 
 const valid = {
   email: "  Owner@Example.TEST ",
@@ -24,5 +24,12 @@ describe("auth contracts", () => {
     const parsed = registerRequestSchema.parse({ ...valid, organizationId: "x", role: "OWNER" });
     expect(parsed).not.toHaveProperty("organizationId");
     expect(parsed).not.toHaveProperty("role");
+  });
+
+  it("validates invitation route params as UUID", () => {
+    const id = "01890000-0000-7000-8000-000000000001";
+    expect(invitationIdParamsSchema.parse({ id })).toEqual({ id });
+    expect(invitationIdParamsSchema.safeParse({ id: "not-a-uuid" }).success).toBe(false);
+    expect(invitationIdParamsSchema.safeParse({ id: "1 OR 1=1" }).success).toBe(false);
   });
 });

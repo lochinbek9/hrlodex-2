@@ -9,6 +9,7 @@ export type AuditAction =
   | "org.switch"
   | "invitation.create"
   | "invitation.accept"
+  | "invitation.revoke"
   | "member.role_change"
   | "member.remove";
 

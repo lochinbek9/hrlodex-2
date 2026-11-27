@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
+  NotFoundException,
   UnauthorizedException,
 } from "@nestjs/common";
 import {
@@ -137,6 +138,54 @@ export class InvitationsService {
       }),
     );
     return rows.map(summary);
+  }
+
+  /**
+   * Revokes a pending invitation in the session's active organization. Foreign-tenant and missing
+   * IDs both answer 404; role hierarchy (`canAssignRole`) prevents HR_MANAGER from revoking OWNER
+   * or HR_MANAGER invitations; non-pending invitations (accepted, already revoked, or expired)
+   * answer 409 via a conditional UPDATE that serializes cleanly against concurrent `accept`.
+   */
+  async revoke(auth: OrgAuth, invitationId: string): Promise<void> {
+    const { organizationId } = auth;
+    await withTenantContext(this.prisma, { organizationId, userId: auth.userId }, async (tx) => {
+      const invitation = await tx.invitation.findFirst({
+        where: { id: invitationId, organizationId },
+        select: { id: true, role: true },
+      });
+      if (!invitation) {
+        throw new NotFoundException("Invitation not found");
+      }
+      if (!canAssignRole(auth.role, invitation.role)) {
+        throw new ForbiddenException("You cannot revoke an invitation with this role");
+      }
+
+      const now = new Date();
+      const revoked = await tx.invitation.updateMany({
+        where: {
+          id: invitation.id,
+          organizationId,
+          acceptedAt: null,
+          revokedAt: null,
+          expiresAt: { gt: now },
+        },
+        data: { revokedAt: now },
+      });
+      if (revoked.count !== 1) {
+        throw new ConflictException("Invitation is no longer pending");
+      }
+
+      await this.audit.record(tx, {
+        organizationId,
+        actorUserId: auth.userId,
+        action: "invitation.revoke",
+        resourceType: "invitation",
+        resourceId: invitation.id,
+        result: "success",
+        // Mirror invitation.create: keep invitee email and tokens out of the audit log.
+        metadata: { role: invitation.role },
+      });
+    });
   }
 
   /**
