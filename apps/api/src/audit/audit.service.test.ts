@@ -12,12 +12,20 @@ describe("sanitizeAuditMetadata", () => {
     });
   });
 
-  it.each(["password", "passwordHash", "token", "inviteToken", "secret", "cookie", "authorization", "sessionId"])(
-    "refuses the credential-like key %s",
-    (key) => {
-      expect(() => sanitizeAuditMetadata({ [key]: "x" })).toThrow(/not allowed/);
-    },
-  );
+  it.each([
+    "password",
+    "passwordHash",
+    "token",
+    "inviteToken",
+    "secret",
+    "cookie",
+    "authorization",
+    "sessionId",
+    "email",
+    "inviteeEmail",
+  ])("refuses the credential- or PII-like key %s", (key) => {
+    expect(() => sanitizeAuditMetadata({ [key]: "x" })).toThrow(/not allowed/);
+  });
 
   it("refuses nested values, long strings and too many keys", () => {
     expect(() => sanitizeAuditMetadata({ nested: { a: 1 } } as never)).toThrow(/primitive/);

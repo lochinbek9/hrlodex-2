@@ -95,22 +95,36 @@ export class AuthService {
       }),
     );
     const organizationId = first?.organizationId ?? null;
-    const issued = await this.issueSession(user.id, organizationId);
     // Audit rows need an organization; a login without one (no memberships) is not recorded.
     // Failed logins have no trustworthy organization either and are only rate-limited.
-    if (organizationId) {
-      await withTenantContext(this.prisma, { organizationId, userId: user.id }, (tx) =>
-        this.audit.record(tx, {
-          organizationId,
-          actorUserId: user.id,
-          action: "auth.login",
-          resourceType: "session",
-          resourceId: issued.sessionId,
-          result: "success",
-        }),
-      );
+    if (!organizationId) {
+      return this.issueSession(user.id, null);
     }
-    return issued;
+
+    const token = generateSessionToken();
+    const session = await withTenantContext(this.prisma, { organizationId, userId: user.id }, async (tx) => {
+      const created = await tx.session.create({
+        data: {
+          audience: "HR",
+          userId: user.id,
+          activeOrganizationId: organizationId,
+          tokenHash: hashSessionToken(token),
+          expiresAt: new Date(Date.now() + SESSION_TTL_SECONDS * 1000),
+        },
+        select: { id: true },
+      });
+      await this.audit.record(tx, {
+        organizationId,
+        actorUserId: user.id,
+        action: "auth.login",
+        resourceType: "session",
+        resourceId: created.id,
+        result: "success",
+      });
+      return created;
+    });
+    const me = await this.me({ sessionId: session.id, userId: user.id, organizationId, role: null });
+    return { token, sessionId: session.id, me };
   }
 
   /** Makes `organizationId` the active organization of an existing session (membership already checked). */
@@ -124,25 +138,54 @@ export class AuthService {
     }
     const session = await this.prisma.session.findUnique({
       where: { tokenHash: hashSessionToken(token) },
-      select: { id: true, userId: true, revokedAt: true, activeOrganizationId: true },
+      select: {
+        id: true,
+        audience: true,
+        userId: true,
+        expiresAt: true,
+        revokedAt: true,
+        activeOrganizationId: true,
+        user: { select: { isActive: true } },
+      },
     });
-    if (!session || session.revokedAt !== null) {
+    if (!session || session.audience !== "HR" || session.revokedAt !== null) {
       return;
     }
-    await this.prisma.session.update({ where: { id: session.id }, data: { revokedAt: new Date() } });
+
+    const now = new Date();
     const { activeOrganizationId: organizationId, userId } = session;
-    if (organizationId && userId) {
-      await withTenantContext(this.prisma, { organizationId, userId }, (tx) =>
-        this.audit.record(tx, {
-          organizationId,
-          actorUserId: userId,
-          action: "auth.logout",
-          resourceType: "session",
-          resourceId: session.id,
-          result: "success",
-        }),
-      );
+    if (!organizationId || !userId || session.expiresAt <= now || !session.user?.isActive) {
+      await this.prisma.session.updateMany({
+        where: { id: session.id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+      return;
     }
+
+    await withTenantContext(this.prisma, { organizationId, userId }, async (tx) => {
+      const claimed = await tx.session.updateMany({
+        where: { id: session.id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+      if (claimed.count !== 1 || session.expiresAt <= new Date()) {
+        return;
+      }
+      const validMembership = await tx.membership.findFirst({
+        where: { organizationId, userId, organization: { isActive: true } },
+        select: { id: true },
+      });
+      if (!validMembership) {
+        return;
+      }
+      await this.audit.record(tx, {
+        organizationId,
+        actorUserId: userId,
+        action: "auth.logout",
+        resourceType: "session",
+        resourceId: session.id,
+        result: "success",
+      });
+    });
   }
 
   /** Resolves a cookie token to an AuthContext, or null if the session is missing, expired, revoked or not HR. */
@@ -211,6 +254,7 @@ export class AuthService {
     await withTenantContext(this.prisma, { organizationId, userId: auth.userId }, async (tx) => {
       await tx.organization.create({ data: { id: organizationId, name } });
       await tx.membership.create({ data: { organizationId, userId: auth.userId, role: "OWNER" } });
+      await tx.session.update({ where: { id: auth.sessionId }, data: { activeOrganizationId: organizationId } });
       await this.audit.record(tx, {
         organizationId,
         actorUserId: auth.userId,
@@ -220,7 +264,6 @@ export class AuthService {
         result: "success",
       });
     });
-    await this.prisma.session.update({ where: { id: auth.sessionId }, data: { activeOrganizationId: organizationId } });
     return this.me({ ...auth, organizationId, role: "OWNER" });
   }
 
@@ -231,7 +274,11 @@ export class AuthService {
         where: { organizationId, userId: auth.userId, organization: { isActive: true } },
         select: { role: true },
       });
-      if (found) {
+      if (!found) {
+        return null;
+      }
+      if (auth.organizationId !== organizationId) {
+        await tx.session.update({ where: { id: auth.sessionId }, data: { activeOrganizationId: organizationId } });
         // Recorded in the target organization only; a failed switch has no organization to record in.
         await this.audit.record(tx, {
           organizationId,
@@ -248,7 +295,6 @@ export class AuthService {
     if (!membership) {
       throw new NotFoundException("Organization not found");
     }
-    await this.prisma.session.update({ where: { id: auth.sessionId }, data: { activeOrganizationId: organizationId } });
     return this.me({ ...auth, organizationId, role: membership.role });
   }
 

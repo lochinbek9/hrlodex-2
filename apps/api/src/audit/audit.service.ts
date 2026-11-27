@@ -13,6 +13,7 @@ export type AuditAction =
   | "member.role_change"
   | "member.remove";
 
+export type AuditResourceType = "user" | "session" | "organization" | "invitation" | "membership";
 export type AuditResult = "success" | "denied" | "failure";
 export type AuditMetadata = Record<string, string | number | boolean | null>;
 
@@ -20,14 +21,14 @@ export interface AuditEvent {
   organizationId: string;
   actorUserId: string | null;
   action: AuditAction;
-  resourceType: string;
+  resourceType: AuditResourceType;
   resourceId?: string | null;
   result: AuditResult;
   metadata?: AuditMetadata;
 }
 
-// Credentials never belong in the audit log, whatever the caller passes.
-const FORBIDDEN_KEY = /pass|token|secret|hash|cookie|authorization|session/i;
+// Credentials and email PII never belong in the audit log, whatever the caller passes.
+const FORBIDDEN_KEY = /pass|token|secret|hash|cookie|authorization|session|email/i;
 const MAX_KEYS = 10;
 const MAX_STRING = 200;
 

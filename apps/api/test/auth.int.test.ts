@@ -5,20 +5,25 @@
  *   TEST_DATABASE_URL=postgresql://hrlodex_app:...  TEST_REDIS_URL=redis://...  pnpm --filter @hrlodex/api test:int
  */
 import "reflect-metadata";
+import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { INestApplication } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { apiEnvSchema, type MeResponse } from "@hrlodex/contracts";
+import { createPrismaClient, type PrismaClient, withTenantContext } from "@hrlodex/db";
 import { Redis } from "ioredis";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AppModule } from "../dist/app.module.js";
 import { configureApp } from "../dist/app.setup.js";
+import { AuditService } from "../dist/audit/audit.service.js";
 
 const HR_ORIGIN = "http://localhost:3001";
 const run = Date.now().toString(36);
+const sha = (token: string) => createHash("sha256").update(token).digest("hex");
 
 let app: INestApplication;
 let base: string;
+let db: PrismaClient;
 
 interface Reply<T = unknown> {
   status: number;
@@ -62,6 +67,8 @@ let aliceCookie: string;
 let bobCookie: string;
 let aliceOrg: string;
 let bobOrg: string;
+let aliceUserId: string;
+let bobUserId: string;
 
 beforeAll(async () => {
   const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -74,6 +81,8 @@ beforeAll(async () => {
   const keys = await redis.keys("rl:*");
   if (keys.length > 0) await redis.del(...keys);
   redis.disconnect();
+
+  db = createPrismaClient(databaseUrl);
 
   const env = apiEnvSchema.parse({
     NODE_ENV: "test",
@@ -94,10 +103,13 @@ beforeAll(async () => {
   bobCookie = b.cookie!;
   aliceOrg = a.body.activeOrganization!.organizationId;
   bobOrg = b.body.activeOrganization!.organizationId;
+  aliceUserId = a.body.user.id;
+  bobUserId = b.body.user.id;
 });
 
 afterAll(async () => {
   await app?.close();
+  await db?.$disconnect();
 });
 
 describe("public surface", () => {
@@ -240,5 +252,232 @@ describe("organizations and tenant isolation", () => {
   it("validates the organization id format", async () => {
     const response = await call("POST", "/auth/switch-organization", { cookie: aliceCookie, body: { organizationId: "1 OR 1=1" } });
     expect(response.status).toBe(400);
+  });
+});
+
+describe("B1.6a auth & organization audit integrity", () => {
+  it("records org.create atomically through POST /orgs", async () => {
+    const created = await call<MeResponse>("POST", "/orgs", {
+      cookie: aliceCookie,
+      body: { name: `Alice audited org ${run}` },
+    });
+    expect(created.status).toBe(201);
+    const createdOrgId = created.body.activeOrganization!.organizationId;
+
+    const logs = await withTenantContext(db, { organizationId: createdOrgId }, (tx) =>
+      tx.auditLog.findMany({ where: { action: "org.create", resourceId: createdOrgId } }),
+    );
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({
+      organizationId: createdOrgId,
+      actorUserId: aliceUserId,
+      action: "org.create",
+      resourceType: "organization",
+      resourceId: createdOrgId,
+      result: "success",
+    });
+
+    // Switch back to aliceOrg for subsequent tests.
+    expect((await call("POST", "/auth/switch-organization", { cookie: aliceCookie, body: { organizationId: aliceOrg } })).status).toBe(200);
+  });
+
+  it("skips duplicate org.switch audit events on no-op switches while still enforcing membership checks", async () => {
+    const beforeCount = await withTenantContext(db, { organizationId: aliceOrg }, (tx) =>
+      tx.auditLog.count({ where: { action: "org.switch", resourceId: aliceOrg } }),
+    );
+
+    const noop = await call<MeResponse>("POST", "/auth/switch-organization", {
+      cookie: aliceCookie,
+      body: { organizationId: aliceOrg },
+    });
+    expect(noop.status).toBe(200);
+    expect(noop.body.activeOrganization?.organizationId).toBe(aliceOrg);
+
+    const afterCount = await withTenantContext(db, { organizationId: aliceOrg }, (tx) =>
+      tx.auditLog.count({ where: { action: "org.switch", resourceId: aliceOrg } }),
+    );
+    expect(afterCount).toBe(beforeCount);
+  });
+
+  it("rolls back session activeOrganizationId update if org.switch audit insertion fails", async () => {
+    const extra = await call<MeResponse>("POST", "/orgs", {
+      cookie: aliceCookie,
+      body: { name: `Alice switch-atomic ${run}` },
+    });
+    expect(extra.status).toBe(201);
+    const extraOrgId = extra.body.activeOrganization!.organizationId;
+
+    const beforeSwitchAudits = await withTenantContext(db, { organizationId: aliceOrg }, (tx) =>
+      tx.auditLog.count({ where: { action: "org.switch", resourceId: aliceOrg } }),
+    );
+
+    const auditService = app.get(AuditService);
+    const spy = vi.spyOn(auditService, "record").mockRejectedValueOnce(new Error("Simulated switch audit failure"));
+    try {
+      const failed = await call("POST", "/auth/switch-organization", {
+        cookie: aliceCookie,
+        body: { organizationId: aliceOrg },
+      });
+      expect(failed.status).toBe(500);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Session remained in extraOrgId and no org.switch audit row was committed.
+    const sessionRow = await db.session.findUniqueOrThrow({ where: { tokenHash: sha(aliceCookie) } });
+    expect(sessionRow.activeOrganizationId).toBe(extraOrgId);
+    const meStillExtra = await call<MeResponse>("GET", "/auth/me", { cookie: aliceCookie });
+    expect(meStillExtra.body.activeOrganization?.organizationId).toBe(extraOrgId);
+
+    const afterFailedAudits = await withTenantContext(db, { organizationId: aliceOrg }, (tx) =>
+      tx.auditLog.count({ where: { action: "org.switch", resourceId: aliceOrg } }),
+    );
+    expect(afterFailedAudits).toBe(beforeSwitchAudits);
+
+    // Subsequent switch succeeds atomically.
+    const recovered = await call<MeResponse>("POST", "/auth/switch-organization", {
+      cookie: aliceCookie,
+      body: { organizationId: aliceOrg },
+    });
+    expect(recovered.status).toBe(200);
+    expect(recovered.body.activeOrganization?.organizationId).toBe(aliceOrg);
+    const afterRecoveredAudits = await withTenantContext(db, { organizationId: aliceOrg }, (tx) =>
+      tx.auditLog.count({ where: { action: "org.switch", resourceId: aliceOrg } }),
+    );
+    expect(afterRecoveredAudits).toBe(beforeSwitchAudits + 1);
+  });
+
+  it("rolls back login session creation when auth.login audit insertion fails, and preserves org-less login", async () => {
+    const beforeSessions = await db.session.count({ where: { userId: bobUserId } });
+    const beforeLoginAudits = await withTenantContext(db, { organizationId: bobOrg }, (tx) =>
+      tx.auditLog.count({ where: { action: "auth.login" } }),
+    );
+
+    const auditService = app.get(AuditService);
+    const spy = vi.spyOn(auditService, "record").mockRejectedValueOnce(new Error("Simulated login audit failure"));
+    try {
+      const failed = await call("POST", "/auth/login", { body: { email: bob.email, password: bob.password } });
+      expect(failed.status).toBe(500);
+      expect(failed.setCookie).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+
+    // No untracked active session remained in PostgreSQL.
+    expect(await db.session.count({ where: { userId: bobUserId } })).toBe(beforeSessions);
+    const afterFailedAudits = await withTenantContext(db, { organizationId: bobOrg }, (tx) =>
+      tx.auditLog.count({ where: { action: "auth.login" } }),
+    );
+    expect(afterFailedAudits).toBe(beforeLoginAudits);
+
+    // Retry succeeds atomically with both session and audit row committed.
+    const okLogin = await call<MeResponse>("POST", "/auth/login", { body: { email: bob.email, password: bob.password } });
+    expect(okLogin.status).toBe(200);
+    const newSession = await db.session.findUniqueOrThrow({ where: { tokenHash: sha(okLogin.cookie!) } });
+    const loginAudit = await withTenantContext(db, { organizationId: bobOrg }, (tx) =>
+      tx.auditLog.findFirst({ where: { action: "auth.login", resourceId: newSession.id } }),
+    );
+    expect(loginAudit).not.toBeNull();
+
+    // User with no memberships can still log in and log out safely without bypassing RLS.
+    const orgless = account("orgless");
+    const reg = await call<MeResponse>("POST", "/auth/register", { body: orgless });
+    expect(reg.status).toBe(201);
+    const orglessOrgId = reg.body.activeOrganization!.organizationId;
+    await withTenantContext(db, { organizationId: orglessOrgId }, (tx) =>
+      tx.membership.deleteMany({ where: { userId: reg.body.user.id } }),
+    );
+    const orglessLogin = await call<MeResponse>("POST", "/auth/login", {
+      body: { email: orgless.email, password: orgless.password },
+    });
+    expect(orglessLogin.status).toBe(200);
+    expect(orglessLogin.body.activeOrganization).toBeNull();
+    expect((await call("POST", "/auth/logout", { cookie: orglessLogin.cookie })).status).toBe(204);
+  });
+
+  it("produces at most one auth.logout audit row under concurrent logout requests", async () => {
+    const login = await call<MeResponse>("POST", "/auth/login", { body: { email: alice.email, password: alice.password } });
+    expect(login.status).toBe(200);
+    const sessionRow = await db.session.findUniqueOrThrow({ where: { tokenHash: sha(login.cookie!) } });
+
+    const replies = await Promise.all(
+      Array.from({ length: 5 }, () => call("POST", "/auth/logout", { cookie: login.cookie })),
+    );
+    expect(replies.map((r) => r.status)).toEqual([204, 204, 204, 204, 204]);
+
+    const updated = await db.session.findUniqueOrThrow({ where: { id: sessionRow.id } });
+    expect(updated.revokedAt).not.toBeNull();
+
+    const logoutAudits = await withTenantContext(db, { organizationId: aliceOrg }, (tx) =>
+      tx.auditLog.count({ where: { action: "auth.logout", resourceId: sessionRow.id } }),
+    );
+    expect(logoutAudits).toBe(1);
+  });
+
+  it("rolls back session revocation if auth.logout audit insertion fails so retry records the audit event", async () => {
+    const login = await call<MeResponse>("POST", "/auth/login", { body: { email: alice.email, password: alice.password } });
+    expect(login.status).toBe(200);
+    const sessionRow = await db.session.findUniqueOrThrow({ where: { tokenHash: sha(login.cookie!) } });
+
+    const auditService = app.get(AuditService);
+    const spy = vi.spyOn(auditService, "record").mockRejectedValueOnce(new Error("Simulated logout audit failure"));
+    try {
+      const failed = await call("POST", "/auth/logout", { cookie: login.cookie });
+      expect(failed.status).toBe(500);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Revocation rolled back: session is still unrevoked, and retry revokes + writes auth.logout atomically.
+    expect((await db.session.findUniqueOrThrow({ where: { id: sessionRow.id } })).revokedAt).toBeNull();
+    expect((await call("GET", "/auth/me", { cookie: login.cookie })).status).toBe(200);
+
+    const retried = await call("POST", "/auth/logout", { cookie: login.cookie });
+    expect(retried.status).toBe(204);
+    expect((await db.session.findUniqueOrThrow({ where: { id: sessionRow.id } })).revokedAt).not.toBeNull();
+
+    const logoutAudits = await withTenantContext(db, { organizationId: aliceOrg }, (tx) =>
+      tx.auditLog.count({ where: { action: "auth.logout", resourceId: sessionRow.id } }),
+    );
+    expect(logoutAudits).toBe(1);
+  });
+
+  it("does not write misleading auth.logout tenant audit events for expired or invalid-org sessions", async () => {
+    const expiredLogin = await call<MeResponse>("POST", "/auth/login", {
+      body: { email: alice.email, password: alice.password },
+    });
+    expect(expiredLogin.status).toBe(200);
+    const expiredSession = await db.session.findUniqueOrThrow({ where: { tokenHash: sha(expiredLogin.cookie!) } });
+    await db.session.update({
+      where: { id: expiredSession.id },
+      data: { expiresAt: new Date(Date.now() - 5_000) },
+    });
+
+    const expiredLogout = await call("POST", "/auth/logout", { cookie: expiredLogin.cookie });
+    expect(expiredLogout.status).toBe(204);
+    expect(expiredLogout.setCookie).toMatch(/Max-Age=0/);
+    expect((await db.session.findUniqueOrThrow({ where: { id: expiredSession.id } })).revokedAt).not.toBeNull();
+
+    const expiredAudits = await withTenantContext(db, { organizationId: aliceOrg }, (tx) =>
+      tx.auditLog.count({ where: { action: "auth.logout", resourceId: expiredSession.id } }),
+    );
+    expect(expiredAudits).toBe(0);
+
+    // Stale activeOrganizationId where membership was removed: revokes session without writing tenant audit event.
+    const staleUser = account("stale-logout");
+    const staleReg = await call<MeResponse>("POST", "/auth/register", { body: staleUser });
+    expect(staleReg.status).toBe(201);
+    const staleOrgId = staleReg.body.activeOrganization!.organizationId;
+    const staleSession = await db.session.findUniqueOrThrow({ where: { tokenHash: sha(staleReg.cookie!) } });
+    await withTenantContext(db, { organizationId: staleOrgId }, (tx) =>
+      tx.membership.deleteMany({ where: { userId: staleReg.body.user.id } }),
+    );
+
+    expect((await call("POST", "/auth/logout", { cookie: staleReg.cookie })).status).toBe(204);
+    expect((await db.session.findUniqueOrThrow({ where: { id: staleSession.id } })).revokedAt).not.toBeNull();
+    const staleAudits = await withTenantContext(db, { organizationId: staleOrgId }, (tx) =>
+      tx.auditLog.count({ where: { action: "auth.logout", resourceId: staleSession.id } }),
+    );
+    expect(staleAudits).toBe(0);
   });
 });
