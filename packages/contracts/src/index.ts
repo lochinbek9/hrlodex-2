@@ -6,3 +6,4 @@ export * from "./jobs.js";
 export * from "./members.js";
 export * from "./rbac.js";
 export * from "./throttle.js";
+export * from "./vacancies.js";

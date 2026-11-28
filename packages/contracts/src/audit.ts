@@ -11,10 +11,21 @@ export const auditActions = [
   "invitation.revoke",
   "member.role_change",
   "member.remove",
+  "job.create",
+  "job.update",
+  "scorecard.upsert",
 ] as const;
 export type AuditAction = (typeof auditActions)[number];
 
-export const auditResourceTypes = ["user", "session", "organization", "invitation", "membership"] as const;
+export const auditResourceTypes = [
+  "user",
+  "session",
+  "organization",
+  "invitation",
+  "membership",
+  "job",
+  "scorecard",
+] as const;
 export type AuditResourceType = (typeof auditResourceTypes)[number];
 
 export const auditResults = ["success", "denied", "failure"] as const;

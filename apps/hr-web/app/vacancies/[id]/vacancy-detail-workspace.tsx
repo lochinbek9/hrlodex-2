@@ -1,0 +1,461 @@
+"use client";
+
+import type { JobDetail, JobStatusName, MeResponse, ScorecardResponse } from "@hrlodex/contracts";
+import { Button } from "@hrlodex/ui/button";
+import { Card, CardDescription, CardTitle } from "@hrlodex/ui/card";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { apiRequest } from "../../../lib/api-client";
+import { ROLE_LABELS, createAuditRequestSequencer } from "../../../lib/audit-logs";
+import {
+  buildUpdateJobPayload,
+  buildUpsertScorecardPayload,
+  mapRequirementsToDraft,
+  mapScorecardToDraft,
+  resolveVacanciesPageAccess,
+  seedCriteriaFromRequirements,
+  type CriterionDraftRow,
+  type RequirementDraftRow,
+} from "../../../lib/vacancies";
+import { WorkspaceNav } from "../../workspace-nav";
+import { VacanciesAccessDeniedCard, VacanciesFeedbackBanner } from "../vacancies-content";
+import { ScorecardEditorCard, VacancyRequirementsEditorCard } from "./vacancy-detail-content";
+
+type SessionState =
+  | { kind: "loading" }
+  | { kind: "error"; message: string }
+  | { kind: "ready"; me: MeResponse };
+
+type DetailLoadState =
+  | { kind: "loading" }
+  | { kind: "not-found" }
+  | { kind: "error"; message: string }
+  | { kind: "ready"; job: JobDetail };
+
+export function VacancyDetailWorkspace({ jobId }: { jobId: string }) {
+  const router = useRouter();
+  const detailSeqRef = useRef<ReturnType<typeof createAuditRequestSequencer> | null>(null);
+  const draftCounterRef = useRef(0);
+  if (!detailSeqRef.current) {
+    detailSeqRef.current = createAuditRequestSequencer();
+  }
+
+  const [session, setSession] = useState<SessionState>({ kind: "loading" });
+  const [detailState, setDetailState] = useState<DetailLoadState>({ kind: "loading" });
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  const [jobTitle, setJobTitle] = useState("");
+  const [jobDescription, setJobDescription] = useState("");
+  const [jobStatus, setJobStatus] = useState<JobStatusName>("DRAFT");
+  const [requirements, setRequirements] = useState<RequirementDraftRow[]>([]);
+  const [jobSaving, setJobSaving] = useState(false);
+  const [jobFormError, setJobFormError] = useState<string | null>(null);
+  const [jobFieldErrors, setJobFieldErrors] = useState<Record<string, string>>({});
+
+  const [scorecardName, setScorecardName] = useState("");
+  const [scorecardDescription, setScorecardDescription] = useState("");
+  const [criteria, setCriteria] = useState<CriterionDraftRow[]>([]);
+  const [scorecardSaving, setScorecardSaving] = useState(false);
+  const [scorecardFormError, setScorecardFormError] = useState<string | null>(null);
+  const [scorecardFieldErrors, setScorecardFieldErrors] = useState<Record<string, string>>({});
+
+  const [feedback, setFeedback] = useState<{ kind: "success" | "error"; message: string } | null>(null);
+
+  const hydrateFromJob = useCallback((job: JobDetail) => {
+    setJobTitle(job.title);
+    setJobDescription(job.description);
+    setJobStatus(job.status);
+    setRequirements(mapRequirementsToDraft(job.requirements));
+    setJobFormError(null);
+    setJobFieldErrors({});
+
+    const scDraft = mapScorecardToDraft(job.scorecard, job.title);
+    setScorecardName(scDraft.name);
+    setScorecardDescription(scDraft.description);
+    setCriteria(scDraft.criteria);
+    setScorecardFormError(null);
+    setScorecardFieldErrors({});
+  }, []);
+
+  const loadSession = useCallback(async () => {
+    setSession({ kind: "loading" });
+    const result = await apiRequest<MeResponse>("/auth/me");
+    if (result.ok) {
+      setSession({ kind: "ready", me: result.data });
+      return;
+    }
+    if (result.status === 401) {
+      router.replace("/login");
+      return;
+    }
+    setSession({ kind: "error", message: result.error.message });
+  }, [router]);
+
+  useEffect(() => {
+    void loadSession();
+    const seq = detailSeqRef.current;
+    return () => {
+      seq?.abortAll();
+    };
+  }, [loadSession]);
+
+  const access = session.kind === "ready" ? resolveVacanciesPageAccess(session.me) : null;
+  const allowedOrgId = access?.kind === "allowed" ? access.organizationId : null;
+
+  useEffect(() => {
+    if (!allowedOrgId) {
+      detailSeqRef.current?.abortAll();
+      return;
+    }
+    const seq = detailSeqRef.current!;
+    const { id, signal } = seq.begin();
+    setDetailState({ kind: "loading" });
+
+    void apiRequest<JobDetail>(`/jobs/${jobId}`, { signal, context: "vacancy-manage" }).then((result) => {
+      if (!seq.isCurrent(id)) return;
+      if (result.ok) {
+        setDetailState({ kind: "ready", job: result.data });
+        hydrateFromJob(result.data);
+        return;
+      }
+      if (result.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      if (result.status === 403) {
+        void loadSession();
+        return;
+      }
+      if (result.status === 404 || result.status === 400) {
+        setDetailState({ kind: "not-found" });
+        return;
+      }
+      setDetailState({ kind: "error", message: result.error.message });
+    });
+  }, [allowedOrgId, jobId, reloadNonce, router, loadSession, hydrateFromJob]);
+
+  async function switchTo(organizationId: string) {
+    if (session.kind === "ready" && session.me.activeOrganization?.organizationId === organizationId) {
+      return;
+    }
+    detailSeqRef.current?.abortAll();
+    const result = await apiRequest<MeResponse>("/auth/switch-organization", {
+      method: "POST",
+      body: { organizationId },
+    });
+    if (result.ok) {
+      router.push("/vacancies");
+    } else if (result.status === 401) {
+      router.replace("/login");
+    } else {
+      setFeedback({ kind: "error", message: result.error.message });
+    }
+  }
+
+  async function logout() {
+    detailSeqRef.current?.abortAll();
+    await apiRequest("/auth/logout", { method: "POST" });
+    router.replace("/login");
+  }
+
+  function moveItem<T>(list: readonly T[], index: number, direction: -1 | 1): T[] {
+    const target = index + direction;
+    if (target < 0 || target >= list.length) {
+      return [...list];
+    }
+    const copy = [...list];
+    const current = copy[index]!;
+    copy[index] = copy[target]!;
+    copy[target] = current;
+    return copy;
+  }
+
+  async function handleSaveJob(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (access?.kind !== "allowed" || detailState.kind !== "ready" || jobSaving) {
+      return;
+    }
+
+    const validated = buildUpdateJobPayload({
+      title: jobTitle,
+      description: jobDescription,
+      status: jobStatus,
+      requirements,
+    });
+    if (!validated.ok) {
+      setJobFormError(validated.message);
+      setJobFieldErrors(validated.fields);
+      return;
+    }
+
+    setJobSaving(true);
+    setJobFormError(null);
+    setJobFieldErrors({});
+    setFeedback(null);
+    const activeOrgAtCall = access.organizationId;
+
+    const result = await apiRequest<JobDetail>(`/jobs/${jobId}`, {
+      method: "PATCH",
+      body: validated.data,
+      context: "vacancy-manage",
+    });
+    setJobSaving(false);
+
+    if (session.kind !== "ready" || session.me.activeOrganization?.organizationId !== activeOrgAtCall) {
+      return;
+    }
+    if (!result.ok) {
+      if (result.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setJobFormError(result.error.message);
+      setJobFieldErrors(result.error.fields);
+      return;
+    }
+
+    setDetailState({ kind: "ready", job: result.data });
+    hydrateFromJob(result.data);
+    setFeedback({
+      kind: "success",
+      message: `Vakansiya saqlandi (versiya v${result.data.version}).`,
+    });
+  }
+
+  async function handleSaveScorecard(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (access?.kind !== "allowed" || detailState.kind !== "ready" || scorecardSaving) {
+      return;
+    }
+
+    const validReqIds = new Set(detailState.job.requirements.map((r) => r.id));
+    const validated = buildUpsertScorecardPayload({
+      name: scorecardName,
+      description: scorecardDescription,
+      criteria,
+      validRequirementIds: validReqIds,
+    });
+    if (!validated.ok) {
+      setScorecardFormError(validated.message);
+      setScorecardFieldErrors(validated.fields);
+      return;
+    }
+
+    setScorecardSaving(true);
+    setScorecardFormError(null);
+    setScorecardFieldErrors({});
+    setFeedback(null);
+    const activeOrgAtCall = access.organizationId;
+
+    const result = await apiRequest<ScorecardResponse>(`/jobs/${jobId}/scorecard`, {
+      method: "PUT",
+      body: validated.data,
+      context: "scorecard-manage",
+    });
+    setScorecardSaving(false);
+
+    if (session.kind !== "ready" || session.me.activeOrganization?.organizationId !== activeOrgAtCall) {
+      return;
+    }
+    if (!result.ok) {
+      if (result.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setScorecardFormError(result.error.message);
+      setScorecardFieldErrors(result.error.fields);
+      return;
+    }
+
+    const updatedJob: JobDetail = {
+      ...detailState.job,
+      scorecard: result.data.scorecard,
+    };
+    setDetailState({ kind: "ready", job: updatedJob });
+    const scDraft = mapScorecardToDraft(result.data.scorecard, updatedJob.title);
+    setScorecardName(scDraft.name);
+    setScorecardDescription(scDraft.description);
+    setCriteria(scDraft.criteria);
+    setFeedback({
+      kind: "success",
+      message: `Baholash mezonlari saqlandi (v${result.data.scorecard?.version ?? 1}).`,
+    });
+  }
+
+  if (session.kind === "loading") {
+    return <p className="text-sm text-muted-foreground">Yuklanmoqda...</p>;
+  }
+
+  if (session.kind === "error") {
+    return (
+      <Card>
+        <CardTitle>Xatolik</CardTitle>
+        <p role="alert" className="mt-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+          {session.message}
+        </p>
+        <div className="mt-4">
+          <Button variant="outline" size="sm" onClick={() => void loadSession()}>
+            Qayta urinish
+          </Button>
+        </div>
+      </Card>
+    );
+  }
+
+  const { me } = session;
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <p className="font-medium">{me.user.fullName}</p>
+          <p className="text-sm text-muted-foreground">
+            {me.user.email}
+            {me.activeOrganization
+              ? ` · ${me.activeOrganization.organizationName} (${ROLE_LABELS[me.activeOrganization.role] ?? me.activeOrganization.role})`
+              : ""}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {me.memberships.length > 1 ? (
+            <label className="flex items-center gap-2 text-sm text-muted-foreground">
+              <span className="sr-only">Tashkilotni almashtirish</span>
+              <select
+                aria-label="Tashkilotni almashtirish"
+                className="h-9 rounded-md border border-border bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                value={me.activeOrganization?.organizationId ?? ""}
+                onChange={(e) => {
+                  if (e.target.value) void switchTo(e.target.value);
+                }}
+              >
+                {me.memberships.map((m) => (
+                  <option key={m.organizationId} value={m.organizationId}>
+                    {m.organizationName} ({ROLE_LABELS[m.role] ?? m.role})
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          <Button variant="outline" onClick={logout}>
+            Chiqish
+          </Button>
+        </div>
+      </div>
+
+      <WorkspaceNav activePath="/vacancies" role={me.activeOrganization?.role ?? null} />
+
+      <div>
+        <Link href="/vacancies" className="text-sm text-muted-foreground underline hover:text-foreground">
+          &larr; Vakansiyalar ro&apos;yxatiga qaytish
+        </Link>
+      </div>
+
+      {access?.kind === "no-organization" ? <VacanciesAccessDeniedCard reason="no-organization" /> : null}
+      {access?.kind === "forbidden" ? <VacanciesAccessDeniedCard reason="forbidden" role={access.role} /> : null}
+
+      {access?.kind === "allowed" ? (
+        <>
+          <VacanciesFeedbackBanner feedback={feedback} onDismiss={() => setFeedback(null)} />
+
+          {detailState.kind === "loading" ? (
+            <Card>
+              <p className="text-sm text-muted-foreground">Vakansiya ma&apos;lumotlari yuklanmoqda...</p>
+            </Card>
+          ) : null}
+
+          {detailState.kind === "not-found" ? (
+            <Card>
+              <CardTitle>Vakansiya topilmadi</CardTitle>
+              <CardDescription>
+                Ushbu vakansiya mavjud emas yoki joriy faol tashkilotga tegishli emas.
+              </CardDescription>
+            </Card>
+          ) : null}
+
+          {detailState.kind === "error" ? (
+            <Card>
+              <CardTitle>Xatolik</CardTitle>
+              <p role="alert" className="mt-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+                {detailState.message}
+              </p>
+              <div className="mt-4">
+                <Button variant="outline" size="sm" onClick={() => setReloadNonce((n) => n + 1)}>
+                  Qayta urinish
+                </Button>
+              </div>
+            </Card>
+          ) : null}
+
+          {detailState.kind === "ready" ? (
+            <>
+              <VacancyRequirementsEditorCard
+                job={detailState.job}
+                canWrite={access.capabilities.canWriteJobs}
+                title={jobTitle}
+                description={jobDescription}
+                status={jobStatus}
+                requirements={requirements}
+                saving={jobSaving}
+                formError={jobFormError}
+                fieldErrors={jobFieldErrors}
+                onTitleChange={setJobTitle}
+                onDescriptionChange={setJobDescription}
+                onStatusChange={setJobStatus}
+                onAddRequirement={() => {
+                  draftCounterRef.current += 1;
+                  setRequirements((prev) => [
+                    ...prev,
+                    { key: `edit-req-${draftCounterRef.current}`, text: "", kind: "MANDATORY", weight: "2" },
+                  ]);
+                }}
+                onUpdateRequirement={(idx, patch) =>
+                  setRequirements((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)))
+                }
+                onMoveRequirement={(idx, dir) => setRequirements((prev) => moveItem(prev, idx, dir))}
+                onRemoveRequirement={(idx) => setRequirements((prev) => prev.filter((_, i) => i !== idx))}
+                onSubmit={(event) => void handleSaveJob(event)}
+              />
+
+              <ScorecardEditorCard
+                scorecard={detailState.job.scorecard}
+                savedRequirements={detailState.job.requirements}
+                canWrite={access.capabilities.canWriteJobs}
+                name={scorecardName}
+                description={scorecardDescription}
+                criteria={criteria}
+                saving={scorecardSaving}
+                formError={scorecardFormError}
+                fieldErrors={scorecardFieldErrors}
+                onNameChange={setScorecardName}
+                onDescriptionChange={setScorecardDescription}
+                onSeedFromRequirements={() =>
+                  setCriteria(seedCriteriaFromRequirements(detailState.job.requirements))
+                }
+                onAddCriterion={() => {
+                  draftCounterRef.current += 1;
+                  setCriteria((prev) => [
+                    ...prev,
+                    {
+                      key: `new-crit-${draftCounterRef.current}`,
+                      name: "",
+                      description: "",
+                      weight: "2",
+                      jobRequirementId: "",
+                    },
+                  ]);
+                }}
+                onUpdateCriterion={(idx, patch) =>
+                  setCriteria((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)))
+                }
+                onMoveCriterion={(idx, dir) => setCriteria((prev) => moveItem(prev, idx, dir))}
+                onRemoveCriterion={(idx) => setCriteria((prev) => prev.filter((_, i) => i !== idx))}
+                onSubmit={(event) => void handleSaveScorecard(event)}
+              />
+            </>
+          ) : null}
+        </>
+      ) : null}
+    </div>
+  );
+}

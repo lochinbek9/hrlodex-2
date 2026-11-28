@@ -53,6 +53,13 @@ describe("audit contracts and cursor codec", () => {
     expect(filtered.action).toBe("member.role_change");
     expect(filtered.resourceType).toBe("membership");
     expect(filtered.result).toBe("success");
+
+    const jobAuditFilter = listAuditLogsQuerySchema.parse({
+      action: "scorecard.upsert",
+      resourceType: "scorecard",
+    });
+    expect(jobAuditFilter.action).toBe("scorecard.upsert");
+    expect(jobAuditFilter.resourceType).toBe("scorecard");
   });
 
   it("rejects out-of-range limits, invalid enums, bad timestamps, inverted ranges, and bad cursors", () => {

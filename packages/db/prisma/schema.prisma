@@ -287,9 +287,10 @@ model JobRequirement {
   position       Int
   createdAt      DateTime        @default(now()) @map("created_at")
 
-  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  job          Job           @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  matchResults MatchResult[]
+  organization      Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  job               Job                  @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  matchResults      MatchResult[]
+  scorecardCriteria ScorecardCriterion[]
 
   @@unique([id, organizationId])
   @@index([organizationId, jobId])
@@ -524,6 +525,7 @@ model Scorecard {
   organizationId String   @map("organization_id") @db.Uuid
   jobId          String   @map("job_id") @db.Uuid
   name           String
+  description    String?
   version        Int      @default(1)
   createdAt      DateTime @default(now()) @map("created_at")
 
@@ -535,26 +537,30 @@ model Scorecard {
 
   @@unique([id, organizationId])
   @@unique([jobId, version])
+  @@index([organizationId, jobId])
   @@map("scorecards")
 }
 
 model ScorecardCriterion {
-  id             String  @id @default(uuid(7)) @db.Uuid
-  organizationId String  @map("organization_id") @db.Uuid
-  scorecardId    String  @map("scorecard_id") @db.Uuid
-  name           String
-  description    String?
+  id               String  @id @default(uuid(7)) @db.Uuid
+  organizationId   String  @map("organization_id") @db.Uuid
+  scorecardId      String  @map("scorecard_id") @db.Uuid
+  jobRequirementId String? @map("job_requirement_id") @db.Uuid
+  name             String
+  description      String?
   /// Set only by HR. AI output never contains or changes weights.
-  weight         Int     @default(1)
-  scaleMin       Int     @default(1) @map("scale_min")
-  scaleMax       Int     @default(5) @map("scale_max")
-  position       Int
+  weight           Int     @default(1)
+  scaleMin         Int     @default(1) @map("scale_min")
+  scaleMax         Int     @default(5) @map("scale_max")
+  position         Int
 
-  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  scorecard    Scorecard     @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  scores       ReportScore[]
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  scorecard      Scorecard       @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  jobRequirement JobRequirement? @relation(fields: [jobRequirementId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  scores         ReportScore[]
 
   @@unique([id, organizationId])
+  @@index([organizationId, scorecardId])
   @@map("scorecard_criteria")
 }
 

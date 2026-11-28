@@ -20,6 +20,8 @@ export type ApiContext =
   | "member-manage"
   | "invite-create"
   | "invite-revoke"
+  | "vacancy-manage"
+  | "scorecard-manage"
   | "default";
 
 interface ErrorBody {
@@ -33,6 +35,11 @@ const FIELD_MESSAGES: Record<string, string> = {
   password: "Parol kamida 10 ta belgidan iborat bo'lishi kerak.",
   fullName: "Ismingizni kiriting.",
   organizationName: "Tashkilot nomini kiriting.",
+  title: "Lavozim nomini to'g'ri kiriting (kamida 2 ta belgi).",
+  description: "Vakansiya tavsifini kiriting.",
+  requirements: "Vakansiya talablari noto'g'ri kiritilgan.",
+  name: "Mezonlar to'plami nomini to'g'ri kiriting.",
+  criteria: "Kamida bitta to'g'ri baholash mezoni kiriting.",
 };
 
 /** Maps an API error response to a user-facing message. Never echoes server internals. */
@@ -63,11 +70,17 @@ export function describeApiError(status: number, body: unknown, context: ApiCont
     if (context === "member-manage") return { message: "Bu a'zoni boshqarish yoki ushbu rolni berish uchun ruxsat yo'q.", fields };
     if (context === "invite-create") return { message: "Ushbu rol bilan taklif yuborish uchun ruxsat yo'q.", fields };
     if (context === "invite-revoke") return { message: "Ushbu taklifni bekor qilish uchun ruxsat yo'q.", fields };
+    if (context === "vacancy-manage" || context === "scorecard-manage") {
+      return { message: "Vakansiya yoki baholash mezonlarini boshqarish uchun ruxsat yo'q.", fields };
+    }
     return { message: "Bu amal uchun ruxsat yo'q.", fields };
   }
   if (status === 404) {
     if (context === "member-manage") return { message: "A'zo topilmadi yoki allaqachon o'chirilgan.", fields };
     if (context === "invite-revoke") return { message: "Taklif topilmadi.", fields };
+    if (context === "vacancy-manage" || context === "scorecard-manage") {
+      return { message: "Vakansiya topilmadi.", fields };
+    }
     return { message: "Topilmadi.", fields };
   }
   if (status === 409) {

@@ -5,6 +5,7 @@ import { AuthModule } from "./auth/auth.module.js";
 import { API_ENV } from "./config/env.js";
 import { DatabaseModule } from "./database/database.module.js";
 import { HealthModule } from "./health/health.module.js";
+import { JobsModule } from "./jobs/jobs.module.js";
 import { MembersModule } from "./members/members.module.js";
 import { RedisModule } from "./redis/redis.module.js";
 
@@ -16,7 +17,7 @@ export class AppModule {
       global: true,
       providers: [{ provide: API_ENV, useValue: env }],
       exports: [API_ENV],
-      imports: [DatabaseModule, RedisModule, AuditModule, HealthModule, AuthModule, MembersModule],
+      imports: [DatabaseModule, RedisModule, AuditModule, HealthModule, AuthModule, MembersModule, JobsModule],
     };
   }
 }

@@ -69,9 +69,9 @@ afterEach(() => {
 
 describe("1. team navigation visibility by permission", () => {
   it("shows Jamoa (/team) for roles holding members.read and hides it for HIRING_MANAGER and null", () => {
-    expect(getWorkspaceNavItems("OWNER").map((i) => i.href)).toEqual(["/", "/team", "/audit-logs"]);
-    expect(getWorkspaceNavItems("HR_MANAGER").map((i) => i.href)).toEqual(["/", "/team"]);
-    expect(getWorkspaceNavItems("RECRUITER").map((i) => i.href)).toEqual(["/", "/team"]);
+    expect(getWorkspaceNavItems("OWNER").map((i) => i.href)).toEqual(["/", "/vacancies", "/team", "/audit-logs"]);
+    expect(getWorkspaceNavItems("HR_MANAGER").map((i) => i.href)).toEqual(["/", "/vacancies", "/team"]);
+    expect(getWorkspaceNavItems("RECRUITER").map((i) => i.href)).toEqual(["/", "/vacancies", "/team"]);
     expect(getWorkspaceNavItems("HIRING_MANAGER").map((i) => i.href)).toEqual(["/"]);
     expect(getWorkspaceNavItems(null).map((i) => i.href)).toEqual(["/"]);
 

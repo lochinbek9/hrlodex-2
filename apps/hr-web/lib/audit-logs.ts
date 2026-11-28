@@ -3,6 +3,7 @@ import {
   auditResourceTypes,
   auditResults,
   hasPermission,
+  permissionScope,
   type AuditAction,
   type AuditResourceType,
   type AuditResult,
@@ -28,6 +29,9 @@ export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   "invitation.revoke": "Taklifni bekor qilish",
   "member.role_change": "A'zo rolini o'zgartirish",
   "member.remove": "A'zoni o'chirish",
+  "job.create": "Vakansiya yaratish",
+  "job.update": "Vakansiyani yangilash",
+  "scorecard.upsert": "Baholash mezonlarini saqlash",
 };
 
 export const AUDIT_RESOURCE_LABELS: Record<AuditResourceType, string> = {
@@ -36,6 +40,8 @@ export const AUDIT_RESOURCE_LABELS: Record<AuditResourceType, string> = {
   organization: "Tashkilot",
   invitation: "Taklif",
   membership: "A'zolik",
+  job: "Vakansiya",
+  scorecard: "Baholash mezoni",
 };
 
 export const AUDIT_RESULT_LABELS: Record<AuditResult, string> = {
@@ -45,13 +51,17 @@ export const AUDIT_RESULT_LABELS: Record<AuditResult, string> = {
 };
 
 export interface WorkspaceNavItem {
-  href: "/" | "/team" | "/audit-logs";
+  href: "/" | "/vacancies" | "/team" | "/audit-logs";
   label: string;
 }
 
 /** Navigation items visible for the active organization's role, driven strictly by permission helpers. */
 export function getWorkspaceNavItems(role: MembershipRoleName | null | undefined): WorkspaceNavItem[] {
   const items: WorkspaceNavItem[] = [{ href: "/", label: "Asosiy" }];
+  // Assigned-scope HIRING_MANAGER access is deferred until B2.9 (job_assignments).
+  if (permissionScope(role, "jobs.read") === "all") {
+    items.push({ href: "/vacancies", label: "Vakansiyalar" });
+  }
   if (hasPermission(role, "members.read")) {
     items.push({ href: "/team", label: "Jamoa" });
   }

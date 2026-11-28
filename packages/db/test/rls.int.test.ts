@@ -217,6 +217,58 @@ describe("RLS policies, every tenant table", () => {
     );
     expect(own.organizationId).toBe(a.orgId);
   });
+
+  it("a scorecard criterion cannot reference another organization's job requirement (B2.1 composite FK)", async () => {
+    const reqAId = uuidv7();
+    const reqBId = uuidv7();
+    const scorecardAId = uuidv7();
+
+    await withTenantContext(prisma, { organizationId: a.orgId }, async (tx) => {
+      await tx.jobRequirement.create({
+        data: { id: reqAId, organizationId: a.orgId, jobId: a.jobId, text: "Req A", kind: "MANDATORY", weight: 2, position: 1 },
+      });
+      await tx.scorecard.create({
+        data: { id: scorecardAId, organizationId: a.orgId, jobId: a.jobId, name: "Asosiy mezonlar", description: "B2.1 test", version: 1 },
+      });
+    });
+
+    await withTenantContext(prisma, { organizationId: b.orgId }, (tx) =>
+      tx.jobRequirement.create({
+        data: { id: reqBId, organizationId: b.orgId, jobId: b.jobId, text: "Req B", kind: "MANDATORY", weight: 2, position: 1 },
+      }),
+    );
+
+    await expect(
+      withTenantContext(prisma, { organizationId: a.orgId }, (tx) =>
+        tx.scorecardCriterion.create({
+          data: {
+            organizationId: a.orgId,
+            scorecardId: scorecardAId,
+            jobRequirementId: reqBId,
+            name: "Cross-tenant criterion",
+            weight: 2,
+            position: 1,
+          },
+        }),
+      ),
+    ).rejects.toThrow(/foreign key/i);
+
+    const ownCriterion = await withTenantContext(prisma, { organizationId: a.orgId }, (tx) =>
+      tx.scorecardCriterion.create({
+        data: {
+          organizationId: a.orgId,
+          scorecardId: scorecardAId,
+          jobRequirementId: reqAId,
+          name: "Same-tenant criterion",
+          description: "Matches Req A",
+          weight: 2,
+          position: 1,
+        },
+      }),
+    );
+    expect(ownCriterion.organizationId).toBe(a.orgId);
+    expect(ownCriterion.jobRequirementId).toBe(reqAId);
+  });
 });
 
 describe("tenant isolation", () => {
