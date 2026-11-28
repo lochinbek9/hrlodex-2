@@ -9,7 +9,7 @@ import type {
 } from "@hrlodex/contracts";
 import { type PrismaClient, type TenantTx, uuidv7, withTenantContext } from "@hrlodex/db";
 import { AuditService } from "../audit/audit.service.js";
-import type { AuthContext } from "../common/http.js";
+import type { AuthContext, CandidateAuthContext } from "../common/http.js";
 import { API_ENV } from "../config/env.js";
 import { PRISMA } from "../database/database.module.js";
 import { hashPassword, verifyPassword } from "./passwords.js";
@@ -322,5 +322,45 @@ export class AuthService {
     });
     const me = await this.me({ sessionId: session.id, userId, organizationId, role: null });
     return { token, sessionId: session.id, me };
+  }
+
+  /**
+   * Resolves a `hrlodex_candidate_session` cookie token to its single-interview context.
+   * Never resolves HR sessions, revoked/expired sessions, or inactive candidate/org rows.
+   */
+  async resolveCandidateInterview(token: string): Promise<CandidateAuthContext | null> {
+    const row = await this.prisma.session.findUnique({
+      where: { tokenHash: hashSessionToken(token) },
+      select: {
+        id: true,
+        audience: true,
+        revokedAt: true,
+        expiresAt: true,
+        candidateAccountId: true,
+        scopedOrganizationId: true,
+        scopedInterviewId: true,
+        candidateAccount: { select: { isActive: true } },
+        scopedOrganization: { select: { isActive: true } },
+      },
+    });
+    if (
+      !row ||
+      row.audience !== "CANDIDATE" ||
+      row.revokedAt !== null ||
+      row.expiresAt <= new Date() ||
+      !row.candidateAccountId ||
+      !row.scopedOrganizationId ||
+      !row.scopedInterviewId ||
+      !row.candidateAccount?.isActive ||
+      !row.scopedOrganization?.isActive
+    ) {
+      return null;
+    }
+    return {
+      sessionId: row.id,
+      candidateAccountId: row.candidateAccountId,
+      organizationId: row.scopedOrganizationId,
+      interviewId: row.scopedInterviewId,
+    };
   }
 }

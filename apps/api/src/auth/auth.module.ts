@@ -19,6 +19,6 @@ import { RateLimiter } from "./rate-limiter.js";
     { provide: APP_GUARD, useClass: AuthGuard },
     { provide: APP_GUARD, useClass: PermissionGuard },
   ],
-  exports: [AuthService],
+  exports: [AuthService, RateLimiter],
 })
 export class AuthModule {}

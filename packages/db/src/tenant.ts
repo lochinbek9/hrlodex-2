@@ -80,3 +80,22 @@ export async function withInvitationTokenContext<T>(
     return fn(tx);
   });
 }
+
+/**
+ * Runs `fn` in one transaction where only the candidate interview invitation token context is set
+ * (RLS policy interview_invitation_by_token). Organization and user contexts are forced empty, so
+ * the token grants a SELECT of at most that one row and never grants writes.
+ */
+export async function withInterviewTokenContext<T>(
+  prisma: PrismaClient,
+  tokenHash: string,
+  fn: (tx: TenantTx) => Promise<T>,
+): Promise<T> {
+  if (!SHA256_HEX.test(tokenHash)) {
+    throw new Error("Invalid interview token context: not a SHA-256 hex digest");
+  }
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT set_config('app.interview_token_hash', ${tokenHash}, true), set_config('app.org_id', '', true), set_config('app.user_id', '', true)`;
+    return fn(tx);
+  });
+}

@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PrismaClient, createPrismaClient } from "../src/index.js";
-import { uuidv7, withTenantContext } from "../src/tenant.js";
+import { uuidv7, withInterviewTokenContext, withTenantContext } from "../src/tenant.js";
 
 const GLOBAL_TABLES = ["users", "candidate_accounts", "sessions", "organizations", "_prisma_migrations"];
 
@@ -119,7 +119,11 @@ describe("RLS policies, every tenant table", () => {
             ? ["membership_self_read:SELECT:(user_id = app_current_user_id())"]
             : table === "invitations"
               ? ["invitation_by_token:SELECT:((app_current_org_id() IS NULL) AND (token_hash = app_current_invitation_token_hash()))"]
-              : [],
+              : table === "interview_invitations"
+                ? [
+                    "interview_invitation_by_token:SELECT:((app_current_org_id() IS NULL) AND (token_hash = app_current_interview_token_hash()))",
+                  ]
+                : [],
       });
     }
   });
@@ -484,6 +488,151 @@ describe("invitation token read (b1_invitations_fk_hardening, B1.5b groundwork)"
       expect(results.filter((n) => n === 1)).toHaveLength(1);
       const joined = await withTenantContext(prisma, { organizationId: a.orgId }, (tx) => tx.membership.count({ where: { userId: { in: users } } }));
       expect(joined).toBe(1);
+    } finally {
+      await pool.$disconnect();
+    }
+  });
+});
+
+describe("candidate interview questions and token-gated interview invitations (B2.2)", () => {
+  const sha = (token: string) => createHash("sha256").update(token).digest("hex");
+
+  it("interview_questions enforces composite tenant FKs on scorecard and criterion", async () => {
+    const scorecardA = uuidv7();
+    const scorecardB = uuidv7();
+    const criterionB = uuidv7();
+
+    await withTenantContext(prisma, { organizationId: a.orgId }, (tx) =>
+      tx.scorecard.create({
+        data: { id: scorecardA, organizationId: a.orgId, jobId: a.jobId, name: "Q Scorecard A", version: 99 },
+      }),
+    );
+
+    await withTenantContext(prisma, { organizationId: b.orgId }, async (tx) => {
+      await tx.scorecard.create({
+        data: { id: scorecardB, organizationId: b.orgId, jobId: b.jobId, name: "Q Scorecard B", version: 99 },
+      });
+      await tx.scorecardCriterion.create({
+        data: { id: criterionB, organizationId: b.orgId, scorecardId: scorecardB, name: "Crit B", weight: 2, position: 1 },
+      });
+    });
+
+    // Cannot attach org B's scorecard or criterion inside org A's context.
+    await expect(
+      withTenantContext(prisma, { organizationId: a.orgId }, (tx) =>
+        tx.interviewQuestion.create({
+          data: {
+            organizationId: a.orgId,
+            scorecardId: scorecardB,
+            promptText: "Cross-org scorecard question",
+            position: 1,
+          },
+        }),
+      ),
+    ).rejects.toThrow(/foreign key/i);
+
+    await expect(
+      withTenantContext(prisma, { organizationId: a.orgId }, (tx) =>
+        tx.interviewQuestion.create({
+          data: {
+            organizationId: a.orgId,
+            scorecardId: scorecardA,
+            criterionId: criterionB,
+            promptText: "Cross-org criterion question",
+            position: 1,
+          },
+        }),
+      ),
+    ).rejects.toThrow(/foreign key/i);
+  });
+
+  it("withInterviewTokenContext reads only the matching interview invitation, permits zero writes, and serializes 10 concurrent claims", async () => {
+    const scA = uuidv7();
+    const scB = uuidv7();
+    const intA = uuidv7();
+    const intB = uuidv7();
+    const invA = uuidv7();
+    const invB = uuidv7();
+    const tokenA = `cand-a-${uuidv7()}`;
+    const tokenB = `cand-b-${uuidv7()}`;
+
+    await withTenantContext(prisma, { organizationId: a.orgId }, async (tx) => {
+      await tx.scorecard.create({ data: { id: scA, organizationId: a.orgId, jobId: a.jobId, name: "SC A", version: 100 } });
+      await tx.interview.create({
+        data: { id: intA, organizationId: a.orgId, applicationId: a.applicationId, scorecardId: scA, status: "INVITED", createdById: a.userId },
+      });
+      await tx.interviewInvitation.create({
+        data: {
+          id: invA,
+          organizationId: a.orgId,
+          interviewId: intA,
+          email: `cand-a-${invA}@example.test`,
+          tokenHash: sha(tokenA),
+          expiresAt: new Date(Date.now() + 86_400_000),
+          invitedById: a.userId,
+        },
+      });
+    });
+
+    await withTenantContext(prisma, { organizationId: b.orgId }, async (tx) => {
+      await tx.scorecard.create({ data: { id: scB, organizationId: b.orgId, jobId: b.jobId, name: "SC B", version: 100 } });
+      await tx.interview.create({
+        data: { id: intB, organizationId: b.orgId, applicationId: b.applicationId, scorecardId: scB, status: "INVITED", createdById: b.userId },
+      });
+      await tx.interviewInvitation.create({
+        data: {
+          id: invB,
+          organizationId: b.orgId,
+          interviewId: intB,
+          email: `cand-b-${invB}@example.test`,
+          tokenHash: sha(tokenB),
+          expiresAt: new Date(Date.now() + 86_400_000),
+          invitedById: b.userId,
+        },
+      });
+    });
+
+    // Token A reads only invA; unknown token reads 0.
+    const foundA = await withInterviewTokenContext(prisma, sha(tokenA), (tx) =>
+      tx.interviewInvitation.findMany({ select: { id: true } }),
+    );
+    expect(foundA.map((r) => r.id)).toEqual([invA]);
+
+    const foundUnknown = await withInterviewTokenContext(prisma, sha(`unknown-${uuidv7()}`), (tx) =>
+      tx.interviewInvitation.count(),
+    );
+    expect(foundUnknown).toBe(0);
+
+    // Token context alone cannot update or delete anything.
+    const mutated = await withInterviewTokenContext(prisma, sha(tokenA), async (tx) => ({
+      claimed: (await tx.interviewInvitation.updateMany({ where: { id: invA }, data: { claimedAt: new Date() } })).count,
+      deleted: (await tx.interviewInvitation.deleteMany({})).count,
+    }));
+    expect(mutated).toEqual({ claimed: 0, deleted: 0 });
+
+    // Organization A context + Organization B token hash never widens reads to invB.
+    const mixed = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT set_config('app.interview_token_hash', ${sha(tokenB)}, true), set_config('app.org_id', ${a.orgId}, true)`;
+      return tx.interviewInvitation.findMany({ select: { id: true } });
+    });
+    expect(mixed.some((r) => r.id === invB)).toBe(false);
+
+    // 10 concurrent claims of invA: at most 1 succeeds.
+    const pool = new PrismaClient({ adapter: new PrismaPg({ connectionString: url!, max: 10 }) });
+    try {
+      const outcomes = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          withTenantContext(pool, { organizationId: a.orgId }, async (tx) => {
+            const res = await tx.interviewInvitation.updateMany({
+              where: { id: invA, organizationId: a.orgId, claimedAt: null, revokedAt: null, expiresAt: { gt: new Date() } },
+              data: { claimedAt: new Date() },
+            });
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            return res.count;
+          }),
+        ),
+      );
+      expect(outcomes.filter((n) => n === 1)).toHaveLength(1);
     } finally {
       await pool.$disconnect();
     }

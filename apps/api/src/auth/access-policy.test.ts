@@ -1,12 +1,18 @@
 import { permissions } from "@hrlodex/contracts";
 import { describe, expect, it } from "vitest";
-import type { AuthContext } from "../common/http.js";
+import type { AuthContext, CandidateAuthContext } from "../common/http.js";
 import { decideAccess } from "./access-policy.js";
 
 const owner: AuthContext = { sessionId: "s", userId: "u", organizationId: "o", role: "OWNER" };
 const recruiter: AuthContext = { ...owner, role: "RECRUITER" };
 const hiringManager: AuthContext = { ...owner, role: "HIRING_MANAGER" };
 const noOrg: AuthContext = { ...owner, organizationId: null, role: null };
+const candidate: CandidateAuthContext = {
+  sessionId: "cs",
+  candidateAccountId: "ca",
+  organizationId: "o",
+  interviewId: "i",
+};
 
 describe("decideAccess", () => {
   it("refuses an endpoint without any policy, even for an OWNER (deny by default)", () => {
@@ -56,5 +62,17 @@ describe("decideAccess", () => {
       expect(decideAccess({ permission }, owner)).toEqual({ decision: "allow", scope: "all" });
       expect(decideAccess({ permission }, { ...owner, role: null }).decision).toBe("deny:no-organization");
     }
+  });
+
+  it("enforces strict audience separation on candidateInterview endpoints and rejects conflicting policies", () => {
+    expect(decideAccess({ candidateInterview: true }, undefined, undefined).decision).toBe("deny:unauthenticated");
+    // An HR OWNER session cannot satisfy a candidateInterview endpoint.
+    expect(decideAccess({ candidateInterview: true }, owner, undefined).decision).toBe("deny:unauthenticated");
+    // A valid candidate interview session satisfies candidateInterview, never HR endpoints.
+    expect(decideAccess({ candidateInterview: true }, undefined, candidate).decision).toBe("allow");
+    expect(decideAccess({ userScoped: true }, undefined, candidate).decision).toBe("deny:unauthenticated");
+    expect(decideAccess({ permission: "jobs.read" }, undefined, candidate).decision).toBe("deny:unauthenticated");
+    // Multiple policies on one route are rejected as misconfigured.
+    expect(decideAccess({ isPublic: true, candidateInterview: true }, owner, candidate).decision).toBe("deny:no-policy");
   });
 });

@@ -1,11 +1,16 @@
 import {
+  createCandidateApplicationRequestSchema,
   createJobRequestSchema,
   jobStatuses,
   permissionScope,
   requirementKinds,
   updateJobRequestSchema,
+  upsertInterviewQuestionsRequestSchema,
   upsertScorecardRequestSchema,
+  type CreateCandidateApplicationRequest,
   type CreateJobRequest,
+  type InterviewQuestionItem,
+  type InterviewStatusName,
   type JobRequirementItem,
   type JobStatusName,
   type MeResponse,
@@ -13,6 +18,7 @@ import {
   type RequirementKindName,
   type ScorecardDetail,
   type UpdateJobRequest,
+  type UpsertInterviewQuestionsRequest,
   type UpsertScorecardRequest,
 } from "@hrlodex/contracts";
 
@@ -27,20 +33,43 @@ export const REQUIREMENT_KIND_LABELS: Record<RequirementKindName, string> = {
   OPTIONAL: "Ixtiyoriy",
 };
 
+export const INTERVIEW_STATUS_LABELS: Record<InterviewStatusName, string> = {
+  SCHEDULED: "Rejalashtirilgan",
+  CREATED: "Yaratilgan",
+  INVITED: "Taklif yuborilgan",
+  CONSENTED: "Rozilik berilgan",
+  IN_PROGRESS: "Suhbat jarayonida",
+  SUBMITTED: "Yuborilgan",
+  TRANSCRIBING: "Matnga o'girilmoqda",
+  TRANSCRIBED: "Matn tayyor",
+  ASSESSING: "Baholanmoqda",
+  READY_FOR_REVIEW: "Ko'rib chiqishga tayyor",
+  COMPLETED: "Yakunlangan",
+  CANCELLED: "Bekor qilingan",
+  EXPIRED: "Muddati tugagan",
+  PROCESSING_FAILED: "Qayta ishlash xatosi",
+};
+
 export interface VacanciesCapabilities {
   canReadJobs: boolean;
   canWriteJobs: boolean;
+  canReadApplications: boolean;
+  canWriteCandidates: boolean;
+  canScheduleInterviews: boolean;
 }
 
 /**
- * Evaluates vacancy & evaluation-criteria capabilities for the caller's role.
+ * Evaluates vacancy, rubric, question, candidate, and interview capabilities for the caller's role.
  * Per B2.0 Approved Decision #4, assigned-scope (`HIRING_MANAGER`) access is deferred until B2.9
- * (`job_assignments`), so B2.1 admits organization-wide (`"all"`) scope holders only.
+ * (`job_assignments`), so B2.1–B2.8 admit organization-wide (`"all"`) scope holders only.
  */
 export function getVacanciesCapabilities(role: MembershipRoleName | null | undefined): VacanciesCapabilities {
   return {
     canReadJobs: permissionScope(role, "jobs.read") === "all",
     canWriteJobs: permissionScope(role, "jobs.write") === "all",
+    canReadApplications: permissionScope(role, "applications.read") === "all",
+    canWriteCandidates: permissionScope(role, "candidates.write") === "all",
+    canScheduleInterviews: permissionScope(role, "interviews.schedule") === "all",
   };
 }
 
@@ -92,17 +121,26 @@ export interface RequirementDraftRow {
 
 export interface CriterionDraftRow {
   key: string;
+  id?: string | undefined;
   name: string;
   description: string;
   weight: string;
   jobRequirementId: string;
 }
 
+export interface QuestionDraftRow {
+  key: string;
+  promptText: string;
+  guidanceText: string;
+  maxAnswerSeconds: string;
+  criterionId: string;
+}
+
 export type ValidationOutcome<T> =
   | { ok: true; data: T }
   | { ok: false; message: string; fields: Record<string, string> };
 
-function parsePositiveWeight(raw: string): number {
+function parsePositiveInteger(raw: string): number {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
     return Number.NaN;
@@ -128,7 +166,7 @@ export function buildCreateJobPayload(input: {
   }
 
   const mappedRequirements = input.requirements.map((row, idx) => {
-    const weight = parsePositiveWeight(row.weight);
+    const weight = parsePositiveInteger(row.weight);
     if (row.text.trim().length < 2) {
       fields[`requirements.${idx}.text`] = "Talab matni kamida 2 ta belgidan iborat bo'lishi kerak.";
     }
@@ -206,7 +244,7 @@ export function buildUpsertScorecardPayload(input: {
   }
 
   const mappedCriteria = input.criteria.map((row, idx) => {
-    const weight = parsePositiveWeight(row.weight);
+    const weight = parsePositiveInteger(row.weight);
     if (row.name.trim().length < 2) {
       fields[`criteria.${idx}.name`] = "Mezon nomi kamida 2 ta belgidan iborat bo'lishi kerak.";
     }
@@ -218,6 +256,7 @@ export function buildUpsertScorecardPayload(input: {
       fields[`criteria.${idx}.jobRequirementId`] = "Tanlangan vakansiya talabi topilmadi.";
     }
     return {
+      ...(row.id ? { id: row.id } : {}),
       name: row.name,
       description: row.description,
       weight,
@@ -250,6 +289,85 @@ export function buildUpsertScorecardPayload(input: {
   return { ok: true, data: parsed.data };
 }
 
+export function buildUpsertQuestionsPayload(input: {
+  questions: readonly QuestionDraftRow[];
+  validCriterionIds?: ReadonlySet<string>;
+}): ValidationOutcome<UpsertInterviewQuestionsRequest> {
+  const fields: Record<string, string> = {};
+
+  const mapped = input.questions.map((row, idx) => {
+    const seconds = parsePositiveInteger(row.maxAnswerSeconds);
+    if (row.promptText.trim().length < 5) {
+      fields[`questions.${idx}.promptText`] = "Savol matni kamida 5 ta belgidan iborat bo'lishi kerak.";
+    }
+    if (!Number.isInteger(seconds) || seconds < 30 || seconds > 300) {
+      fields[`questions.${idx}.maxAnswerSeconds`] = "Javob vaqti 30 dan 300 soniyagacha bo'lishi kerak.";
+    }
+    const critId = row.criterionId.trim();
+    if (critId && input.validCriterionIds && !input.validCriterionIds.has(critId)) {
+      fields[`questions.${idx}.criterionId`] = "Tanlangan baholash mezoni topilmadi.";
+    }
+    return {
+      promptText: row.promptText,
+      guidanceText: row.guidanceText,
+      maxAnswerSeconds: seconds,
+      criterionId: critId ? critId : null,
+    };
+  });
+
+  if (Object.keys(fields).length > 0) {
+    return {
+      ok: false,
+      message: "Intervyu savollari ma'lumotlarini tekshiring.",
+      fields,
+    };
+  }
+
+  const parsed = upsertInterviewQuestionsRequestSchema.safeParse({
+    questions: mapped,
+  });
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: "Intervyu savollari ma'lumotlarini tekshiring.",
+      fields,
+    };
+  }
+  return { ok: true, data: parsed.data };
+}
+
+export function buildCreateCandidatePayload(input: {
+  fullName: string;
+  email: string;
+  phone: string;
+}): ValidationOutcome<CreateCandidateApplicationRequest> {
+  const fields: Record<string, string> = {};
+  if (input.fullName.trim().length < 1) {
+    fields.fullName = "Nomzod ism va familiyasini kiriting.";
+  }
+
+  const parsed = createCandidateApplicationRequestSchema.safeParse({
+    fullName: input.fullName,
+    email: input.email,
+    phone: input.phone,
+  });
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
+      const key = String(issue.path[0] ?? "");
+      if (key === "email" && !fields.email) fields.email = "Email manzil noto'g'ri.";
+      if (key === "fullName" && !fields.fullName) fields.fullName = "Nomzod ism va familiyasini kiriting.";
+      if (key === "phone" && !fields.phone) fields.phone = "Telefon raqami 5–40 ta belgidan iborat bo'lishi kerak.";
+    }
+    return {
+      ok: false,
+      message: "Nomzod ma'lumotlarini tekshiring.",
+      fields,
+    };
+  }
+
+  return { ok: true, data: parsed.data };
+}
+
 /** Converts current vacancy requirements into editable evaluation-criterion draft rows. */
 export function seedCriteriaFromRequirements(
   requirements: readonly JobRequirementItem[],
@@ -276,16 +394,28 @@ export function mapRequirementsToDraft(requirements: readonly JobRequirementItem
   }));
 }
 
+export function mapQuestionsToDraft(questions: readonly InterviewQuestionItem[]): QuestionDraftRow[] {
+  return questions.map((q) => ({
+    key: `q-${q.id}`,
+    promptText: q.promptText,
+    guidanceText: q.guidanceText ?? "",
+    maxAnswerSeconds: String(q.maxAnswerSeconds),
+    criterionId: q.criterionId ?? "",
+  }));
+}
+
 export function mapScorecardToDraft(scorecard: ScorecardDetail | null, jobTitle: string): {
   name: string;
   description: string;
   criteria: CriterionDraftRow[];
+  questions: QuestionDraftRow[];
 } {
   if (!scorecard) {
     return {
       name: `${jobTitle} — Baholash mezonlari`,
       description: "",
       criteria: [],
+      questions: [],
     };
   }
   return {
@@ -293,10 +423,12 @@ export function mapScorecardToDraft(scorecard: ScorecardDetail | null, jobTitle:
     description: scorecard.description ?? "",
     criteria: scorecard.criteria.map((criterion) => ({
       key: `crit-${criterion.id}`,
+      id: criterion.id,
       name: criterion.name,
       description: criterion.description ?? "",
       weight: String(criterion.weight),
       jobRequirementId: criterion.jobRequirementId ?? "",
     })),
+    questions: mapQuestionsToDraft(scorecard.questions),
   };
 }

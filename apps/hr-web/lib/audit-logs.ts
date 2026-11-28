@@ -32,6 +32,17 @@ export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   "job.create": "Vakansiya yaratish",
   "job.update": "Vakansiyani yangilash",
   "scorecard.upsert": "Baholash mezonlarini saqlash",
+  "questions.upsert": "Intervyu savollarini saqlash",
+  "candidate.create": "Nomzod profilini yaratish",
+  "application.create": "Vakansiyaga nomzod biriktirish",
+  "interview.create": "Suhbat sessiyasini yaratish",
+  "interview.invite": "Nomzod suhbat havolasini yaratish",
+  "interview.access": "Nomzod suhbat havolasini ochishi",
+  "interview.consent": "Nomzod roziligini tasdiqlash",
+  "consent.withdraw": "Nomzod roziligini qaytarib olish",
+  "interview.start": "Suhbatni boshlash",
+  "interview.cancel": "Suhbatni bekor qilish",
+  "interview.expire": "Suhbat muddati tugashi",
 };
 
 export const AUDIT_RESOURCE_LABELS: Record<AuditResourceType, string> = {
@@ -42,6 +53,11 @@ export const AUDIT_RESOURCE_LABELS: Record<AuditResourceType, string> = {
   membership: "A'zolik",
   job: "Vakansiya",
   scorecard: "Baholash mezoni",
+  candidate: "Nomzod",
+  application: "Ariza",
+  interview: "Suhbat",
+  interview_invitation: "Suhbat taklifi",
+  consent: "Rozilik",
 };
 
 export const AUDIT_RESULT_LABELS: Record<AuditResult, string> = {

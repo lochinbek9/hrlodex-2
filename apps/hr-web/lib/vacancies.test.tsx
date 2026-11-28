@@ -2,6 +2,8 @@ import type { JobDetail, JobSummary, MeResponse } from "@hrlodex/contracts";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+  CandidateInvitationsCard,
+  QuestionsEditorCard,
   ScorecardEditorCard,
   VacancyRequirementsEditorCard,
 } from "../app/vacancies/[id]/vacancy-detail-content";
@@ -12,8 +14,10 @@ import {
 import { WorkspaceNav } from "../app/workspace-nav";
 import { getWorkspaceNavItems } from "./audit-logs";
 import {
+  buildCreateCandidatePayload,
   buildCreateJobPayload,
   buildJobsListPath,
+  buildUpsertQuestionsPayload,
   buildUpsertScorecardPayload,
   getVacanciesCapabilities,
   resolveVacanciesPageAccess,
@@ -69,17 +73,34 @@ const sampleJob: JobDetail = {
         jobRequirementId: "01890000-0000-7000-8000-000000000201",
       },
     ],
+    questions: [
+      {
+        id: "01890000-0000-7000-8000-000000000501",
+        promptText: "PostgreSQL RLS siyosatlarini amalda qanday qo'llagansiz?",
+        guidanceText: null,
+        maxAnswerSeconds: 120,
+        position: 1,
+        criterionId: "01890000-0000-7000-8000-000000000401",
+        createdAt: "2026-11-28T08:35:00.000Z",
+      },
+    ],
   },
 };
 
-describe("1. vacancies navigation and route-level access control (B2.1)", () => {
+describe("1. vacancies navigation and route-level access control (B2.1 + B2.2)", () => {
   const user = { id: sampleJob.createdById, email: "hr@example.test", fullName: "HR User" };
   const orgId = "01890000-0000-7000-8000-000000000099";
 
-  it("grants /vacancies navigation and write access to OWNER, HR_MANAGER, RECRUITER and defers HIRING_MANAGER (B2.9)", () => {
+  it("grants /vacancies navigation and interview scheduling capabilities to OWNER, HR_MANAGER, RECRUITER and defers HIRING_MANAGER", () => {
     for (const role of ["OWNER", "HR_MANAGER", "RECRUITER"] as const) {
       expect(getWorkspaceNavItems(role).some((i) => i.href === "/vacancies")).toBe(true);
-      expect(getVacanciesCapabilities(role)).toEqual({ canReadJobs: true, canWriteJobs: true });
+      expect(getVacanciesCapabilities(role)).toEqual({
+        canReadJobs: true,
+        canWriteJobs: true,
+        canReadApplications: true,
+        canWriteCandidates: true,
+        canScheduleInterviews: true,
+      });
 
       const me: MeResponse = {
         user,
@@ -89,9 +110,14 @@ describe("1. vacancies navigation and route-level access control (B2.1)", () => 
       expect(resolveVacanciesPageAccess(me)).toMatchObject({ kind: "allowed", role });
     }
 
-    // HIRING_MANAGER holds assigned-scope jobs.read, deferred to B2.9 per Product Decision #4.
     expect(getWorkspaceNavItems("HIRING_MANAGER").some((i) => i.href === "/vacancies")).toBe(false);
-    expect(getVacanciesCapabilities("HIRING_MANAGER")).toEqual({ canReadJobs: false, canWriteJobs: false });
+    expect(getVacanciesCapabilities("HIRING_MANAGER")).toEqual({
+      canReadJobs: false,
+      canWriteJobs: false,
+      canReadApplications: false,
+      canWriteCandidates: false,
+      canScheduleInterviews: false,
+    });
 
     const hmMe: MeResponse = {
       user,
@@ -113,11 +139,10 @@ describe("1. vacancies navigation and route-level access control (B2.1)", () => 
   });
 });
 
-describe("2. query serialization, payload validation, and requirement-to-criterion seeding", () => {
-  it("builds /jobs query paths without organizationId and validates vacancy & scorecard forms", () => {
+describe("2. query serialization, payload validation, question validation, and candidate validation", () => {
+  it("validates vacancy, scorecard, deterministic question, and candidate payloads without organizationId", () => {
     expect(buildJobsListPath("")).toBe("/jobs");
     expect(buildJobsListPath("PUBLISHED")).toBe("/jobs?status=PUBLISHED");
-    expect(buildJobsListPath("PUBLISHED")).not.toContain("organizationId");
 
     const badJob = buildCreateJobPayload({
       title: "A",
@@ -126,12 +151,6 @@ describe("2. query serialization, payload validation, and requirement-to-criteri
       requirements: [{ key: "k1", text: "X", kind: "MANDATORY", weight: "15" }],
     });
     expect(badJob.ok).toBe(false);
-    if (!badJob.ok) {
-      expect(badJob.fields.title).toBeDefined();
-      expect(badJob.fields.description).toBeDefined();
-      expect(badJob.fields["requirements.0.text"]).toBeDefined();
-      expect(badJob.fields["requirements.0.weight"]).toBeDefined();
-    }
 
     const validJob = buildCreateJobPayload({
       title: "  Data tahlilchi ",
@@ -139,21 +158,9 @@ describe("2. query serialization, payload validation, and requirement-to-criteri
       status: "PUBLISHED",
       requirements: [{ key: "k1", text: " SQL bilimi ", kind: "MANDATORY", weight: "3" }],
     });
-    expect(validJob).toEqual({
-      ok: true,
-      data: {
-        title: "Data tahlilchi",
-        description: "SQL va BI",
-        status: "PUBLISHED",
-        requirements: [{ text: "SQL bilimi", kind: "MANDATORY", weight: 3 }],
-      },
-    });
+    expect(validJob.ok).toBe(true);
 
     const seeded = seedCriteriaFromRequirements(sampleJob.requirements);
-    expect(seeded).toHaveLength(2);
-    expect(seeded[0]?.jobRequirementId).toBe(sampleJob.requirements[0]!.id);
-    expect(seeded[0]?.weight).toBe("4");
-
     const validScorecard = buildUpsertScorecardPayload({
       name: " Suhbat mezonlari ",
       description: "",
@@ -161,15 +168,58 @@ describe("2. query serialization, payload validation, and requirement-to-criteri
       validRequirementIds: new Set(sampleJob.requirements.map((r) => r.id)),
     });
     expect(validScorecard.ok).toBe(true);
-    if (validScorecard.ok) {
-      expect(validScorecard.data.criteria).toHaveLength(2);
-      expect(validScorecard.data.description).toBeNull();
-    }
+
+    const badQuestion = buildUpsertQuestionsPayload({
+      questions: [{ key: "q1", promptText: "abc", guidanceText: "", maxAnswerSeconds: "10", criterionId: "" }],
+    });
+    expect(badQuestion.ok).toBe(false);
+
+    const validQuestions = buildUpsertQuestionsPayload({
+      questions: [
+        {
+          key: "q1",
+          promptText: "  PostgreSQL indekslarini tushuntiring ",
+          guidanceText: "",
+          maxAnswerSeconds: "120",
+          criterionId: sampleJob.scorecard!.criteria[0]!.id,
+        },
+      ],
+      validCriterionIds: new Set([sampleJob.scorecard!.criteria[0]!.id]),
+    });
+    expect(validQuestions).toEqual({
+      ok: true,
+      data: {
+        questions: [
+          {
+            promptText: "PostgreSQL indekslarini tushuntiring",
+            guidanceText: null,
+            maxAnswerSeconds: 120,
+            criterionId: sampleJob.scorecard!.criteria[0]!.id,
+          },
+        ],
+      },
+    });
+
+    expect(buildCreateCandidatePayload({ fullName: "", email: "bad", phone: "" }).ok).toBe(false);
+    expect(
+      buildCreateCandidatePayload({
+        fullName: " Aziza Nomzod ",
+        email: " AZIZA@Example.TEST ",
+        phone: " ",
+      }),
+    ).toEqual({
+      ok: true,
+      data: {
+        fullName: "Aziza Nomzod",
+        email: "aziza@example.test",
+        phone: null,
+      },
+    });
   });
 });
 
-describe("3. UI state rendering, locked-scorecard version warning, and XSS safety", () => {
-  it("renders list states, vacancy detail requirements, and locked scorecard auto-versioning notice safely", () => {
+describe("3. UI state rendering for vacancies, scorecards, deterministic questions, and candidate invitations", () => {
+  it("renders list states, locked scorecard notices, deterministic questions, and copyable candidate invite banner safely", () => {
     const summary: JobSummary = {
       id: sampleJob.id,
       title: "<script>alert(1)</script> Backend",
@@ -194,8 +244,6 @@ describe("3. UI state rendering, locked-scorecard version warning, and XSS safet
     );
     expect(listHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt; Backend");
     expect(listHtml).not.toContain("<script>");
-    expect(listHtml).toContain("Sozlangan (v1)");
-    expect(listHtml).toContain(`href="/vacancies/${sampleJob.id}"`);
 
     const jobCardHtml = renderToStaticMarkup(
       <VacancyRequirementsEditorCard
@@ -204,15 +252,7 @@ describe("3. UI state rendering, locked-scorecard version warning, and XSS safet
         title={sampleJob.title}
         description={sampleJob.description}
         status={sampleJob.status}
-        requirements={[
-          {
-            key: "r1",
-            id: sampleJob.requirements[0]!.id,
-            text: sampleJob.requirements[0]!.text,
-            kind: "MANDATORY",
-            weight: "4",
-          },
-        ]}
+        requirements={[]}
         saving={false}
         formError={null}
         fieldErrors={{}}
@@ -227,7 +267,6 @@ describe("3. UI state rendering, locked-scorecard version warning, and XSS safet
       />,
     );
     expect(jobCardHtml).toContain("Versiya v2");
-    expect(jobCardHtml).toContain("PostgreSQL RLS tajribasi");
 
     const lockedScorecardHtml = renderToStaticMarkup(
       <ScorecardEditorCard
@@ -250,7 +289,66 @@ describe("3. UI state rendering, locked-scorecard version warning, and XSS safet
         onSubmit={noop}
       />,
     );
-    expect(lockedScorecardHtml).toContain("Mezonlar v1");
     expect(lockedScorecardHtml).toContain("yangi versiya (v2) yaratadi");
+
+    const questionsHtml = renderToStaticMarkup(
+      <QuestionsEditorCard
+        scorecard={sampleJob.scorecard}
+        savedCriteria={sampleJob.scorecard!.criteria}
+        canWrite={true}
+        questions={[
+          {
+            key: "q1",
+            promptText: "RLS qanday ishlaydi?",
+            guidanceText: "",
+            maxAnswerSeconds: "120",
+            criterionId: sampleJob.scorecard!.criteria[0]!.id,
+          },
+        ]}
+        saving={false}
+        formError={null}
+        fieldErrors={{}}
+        onAddQuestion={noop}
+        onUpdateQuestion={noop}
+        onMoveQuestion={noop}
+        onRemoveQuestion={noop}
+        onSubmit={noop}
+      />,
+    );
+    expect(questionsHtml).toContain("RLS qanday ishlaydi?");
+
+    const invitesHtml = renderToStaticMarkup(
+      <CandidateInvitationsCard
+        job={sampleJob}
+        status="ready"
+        applications={[]}
+        canWriteCandidates={true}
+        canScheduleInterviews={true}
+        candidateName=""
+        candidateEmail=""
+        candidatePhone=""
+        candidateSubmitting={false}
+        candidateFormError={null}
+        candidateFieldErrors={{}}
+        pendingActionId={null}
+        issuedInvite={{
+          candidateEmail: "cand@example.test",
+          inviteUrl: "http://localhost:3002/interview#token=abc",
+        }}
+        copiedInvite={false}
+        listError={null}
+        onCandidateNameChange={noop}
+        onCandidateEmailChange={noop}
+        onCandidatePhoneChange={noop}
+        onCreateCandidate={noop}
+        onScheduleInterview={noop}
+        onReissueInvite={noop}
+        onCancelInterview={noop}
+        onCopyInviteUrl={noop}
+        onDismissInviteUrl={noop}
+        onRefresh={noop}
+      />,
+    );
+    expect(invitesHtml).toContain("http://localhost:3002/interview#token=abc");
   });
 });

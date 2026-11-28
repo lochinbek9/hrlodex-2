@@ -1,6 +1,16 @@
 "use client";
 
-import type { JobDetail, JobStatusName, MeResponse, ScorecardResponse } from "@hrlodex/contracts";
+import type {
+  ApplicationItem,
+  ApplicationListResponse,
+  CreateInterviewSessionResponse,
+  InterviewQuestionsResponse,
+  InterviewSummary,
+  JobDetail,
+  JobStatusName,
+  MeResponse,
+  ScorecardResponse,
+} from "@hrlodex/contracts";
 import { Button } from "@hrlodex/ui/button";
 import { Card, CardDescription, CardTitle } from "@hrlodex/ui/card";
 import Link from "next/link";
@@ -9,18 +19,27 @@ import { type FormEvent, useCallback, useEffect, useRef, useState } from "react"
 import { apiRequest } from "../../../lib/api-client";
 import { ROLE_LABELS, createAuditRequestSequencer } from "../../../lib/audit-logs";
 import {
+  buildCreateCandidatePayload,
   buildUpdateJobPayload,
+  buildUpsertQuestionsPayload,
   buildUpsertScorecardPayload,
+  mapQuestionsToDraft,
   mapRequirementsToDraft,
   mapScorecardToDraft,
   resolveVacanciesPageAccess,
   seedCriteriaFromRequirements,
   type CriterionDraftRow,
+  type QuestionDraftRow,
   type RequirementDraftRow,
 } from "../../../lib/vacancies";
 import { WorkspaceNav } from "../../workspace-nav";
-import { VacanciesAccessDeniedCard, VacanciesFeedbackBanner } from "../vacancies-content";
-import { ScorecardEditorCard, VacancyRequirementsEditorCard } from "./vacancy-detail-content";
+import { VacanciesAccessDeniedCard, VacanciesFeedbackBanner, type ResourceStatus } from "../vacancies-content";
+import {
+  CandidateInvitationsCard,
+  QuestionsEditorCard,
+  ScorecardEditorCard,
+  VacancyRequirementsEditorCard,
+} from "./vacancy-detail-content";
 
 type SessionState =
   | { kind: "loading" }
@@ -36,10 +55,10 @@ type DetailLoadState =
 export function VacancyDetailWorkspace({ jobId }: { jobId: string }) {
   const router = useRouter();
   const detailSeqRef = useRef<ReturnType<typeof createAuditRequestSequencer> | null>(null);
+  const appsSeqRef = useRef<ReturnType<typeof createAuditRequestSequencer> | null>(null);
   const draftCounterRef = useRef(0);
-  if (!detailSeqRef.current) {
-    detailSeqRef.current = createAuditRequestSequencer();
-  }
+  if (!detailSeqRef.current) detailSeqRef.current = createAuditRequestSequencer();
+  if (!appsSeqRef.current) appsSeqRef.current = createAuditRequestSequencer();
 
   const [session, setSession] = useState<SessionState>({ kind: "loading" });
   const [detailState, setDetailState] = useState<DetailLoadState>({ kind: "loading" });
@@ -60,6 +79,27 @@ export function VacancyDetailWorkspace({ jobId }: { jobId: string }) {
   const [scorecardFormError, setScorecardFormError] = useState<string | null>(null);
   const [scorecardFieldErrors, setScorecardFieldErrors] = useState<Record<string, string>>({});
 
+  const [questions, setQuestions] = useState<QuestionDraftRow[]>([]);
+  const [questionsSaving, setQuestionsSaving] = useState(false);
+  const [questionsFormError, setQuestionsFormError] = useState<string | null>(null);
+  const [questionsFieldErrors, setQuestionsFieldErrors] = useState<Record<string, string>>({});
+
+  const [appsStatus, setAppsStatus] = useState<ResourceStatus>("initial-loading");
+  const [applications, setApplications] = useState<ApplicationItem[]>([]);
+  const [appsError, setAppsError] = useState<string | null>(null);
+  const [reloadAppsNonce, setReloadAppsNonce] = useState(0);
+  const appsLoadedOnceRef = useRef(false);
+
+  const [candidateName, setCandidateName] = useState("");
+  const [candidateEmail, setCandidateEmail] = useState("");
+  const [candidatePhone, setCandidatePhone] = useState("");
+  const [candidateSubmitting, setCandidateSubmitting] = useState(false);
+  const [candidateFormError, setCandidateFormError] = useState<string | null>(null);
+  const [candidateFieldErrors, setCandidateFieldErrors] = useState<Record<string, string>>({});
+  const [pendingActionId, setPendingActionId] = useState<string | null>(null);
+  const [issuedInvite, setIssuedInvite] = useState<{ candidateEmail: string; inviteUrl: string } | null>(null);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+
   const [feedback, setFeedback] = useState<{ kind: "success" | "error"; message: string } | null>(null);
 
   const hydrateFromJob = useCallback((job: JobDetail) => {
@@ -76,6 +116,10 @@ export function VacancyDetailWorkspace({ jobId }: { jobId: string }) {
     setCriteria(scDraft.criteria);
     setScorecardFormError(null);
     setScorecardFieldErrors({});
+
+    setQuestions(scDraft.questions);
+    setQuestionsFormError(null);
+    setQuestionsFieldErrors({});
   }, []);
 
   const loadSession = useCallback(async () => {
@@ -94,14 +138,17 @@ export function VacancyDetailWorkspace({ jobId }: { jobId: string }) {
 
   useEffect(() => {
     void loadSession();
-    const seq = detailSeqRef.current;
+    const detailSeq = detailSeqRef.current;
+    const appsSeq = appsSeqRef.current;
     return () => {
-      seq?.abortAll();
+      detailSeq?.abortAll();
+      appsSeq?.abortAll();
     };
   }, [loadSession]);
 
   const access = session.kind === "ready" ? resolveVacanciesPageAccess(session.me) : null;
   const allowedOrgId = access?.kind === "allowed" ? access.organizationId : null;
+  const canReadApplications = access?.kind === "allowed" ? access.capabilities.canReadApplications : false;
 
   useEffect(() => {
     if (!allowedOrgId) {
@@ -135,11 +182,42 @@ export function VacancyDetailWorkspace({ jobId }: { jobId: string }) {
     });
   }, [allowedOrgId, jobId, reloadNonce, router, loadSession, hydrateFromJob]);
 
+  useEffect(() => {
+    if (!allowedOrgId || !canReadApplications || detailState.kind !== "ready") {
+      appsSeqRef.current?.abortAll();
+      return;
+    }
+    const seq = appsSeqRef.current!;
+    const { id, signal } = seq.begin();
+    setAppsError(null);
+    setAppsStatus(appsLoadedOnceRef.current ? "refreshing" : "initial-loading");
+
+    void apiRequest<ApplicationListResponse>(`/jobs/${jobId}/applications`, {
+      signal,
+      context: "interview-manage",
+    }).then((result) => {
+      if (!seq.isCurrent(id)) return;
+      if (result.ok) {
+        appsLoadedOnceRef.current = true;
+        setApplications(result.data.items);
+        setAppsStatus("ready");
+        return;
+      }
+      if (result.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setAppsError(result.error.message);
+      setAppsStatus("error");
+    });
+  }, [allowedOrgId, canReadApplications, detailState.kind, jobId, reloadAppsNonce, router]);
+
   async function switchTo(organizationId: string) {
     if (session.kind === "ready" && session.me.activeOrganization?.organizationId === organizationId) {
       return;
     }
     detailSeqRef.current?.abortAll();
+    appsSeqRef.current?.abortAll();
     const result = await apiRequest<MeResponse>("/auth/switch-organization", {
       method: "POST",
       body: { organizationId },
@@ -155,6 +233,7 @@ export function VacancyDetailWorkspace({ jobId }: { jobId: string }) {
 
   async function logout() {
     detailSeqRef.current?.abortAll();
+    appsSeqRef.current?.abortAll();
     await apiRequest("/auth/logout", { method: "POST" });
     router.replace("/login");
   }
@@ -277,10 +356,272 @@ export function VacancyDetailWorkspace({ jobId }: { jobId: string }) {
     setScorecardName(scDraft.name);
     setScorecardDescription(scDraft.description);
     setCriteria(scDraft.criteria);
+    setQuestions(scDraft.questions);
     setFeedback({
       kind: "success",
       message: `Baholash mezonlari saqlandi (v${result.data.scorecard?.version ?? 1}).`,
     });
+  }
+
+  async function handleSaveQuestions(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (access?.kind !== "allowed" || detailState.kind !== "ready" || questionsSaving) {
+      return;
+    }
+
+    const validCritIds = new Set(detailState.job.scorecard?.criteria.map((c) => c.id) ?? []);
+    const validated = buildUpsertQuestionsPayload({
+      questions,
+      validCriterionIds: validCritIds,
+    });
+    if (!validated.ok) {
+      setQuestionsFormError(validated.message);
+      setQuestionsFieldErrors(validated.fields);
+      return;
+    }
+
+    setQuestionsSaving(true);
+    setQuestionsFormError(null);
+    setQuestionsFieldErrors({});
+    setFeedback(null);
+    const activeOrgAtCall = access.organizationId;
+
+    const result = await apiRequest<InterviewQuestionsResponse>(`/jobs/${jobId}/questions`, {
+      method: "PUT",
+      body: validated.data,
+      context: "questions-manage",
+    });
+    setQuestionsSaving(false);
+
+    if (session.kind !== "ready" || session.me.activeOrganization?.organizationId !== activeOrgAtCall) {
+      return;
+    }
+    if (!result.ok) {
+      if (result.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setQuestionsFormError(result.error.message);
+      setQuestionsFieldErrors(result.error.fields);
+      return;
+    }
+
+    // Reload full job detail if a new scorecard version was minted; otherwise update questions locally.
+    if (
+      detailState.job.scorecard &&
+      result.data.scorecardId === detailState.job.scorecard.id &&
+      result.data.version === detailState.job.scorecard.version
+    ) {
+      const updatedScorecard = {
+        ...detailState.job.scorecard,
+        isLocked: result.data.isLocked,
+        questions: result.data.questions,
+      };
+      setDetailState({
+        kind: "ready",
+        job: { ...detailState.job, scorecard: updatedScorecard },
+      });
+      setQuestions(mapQuestionsToDraft(result.data.questions));
+    } else {
+      setReloadNonce((n) => n + 1);
+    }
+
+    setFeedback({
+      kind: "success",
+      message: `Intervyu savollari saqlandi (v${result.data.version ?? 1}).`,
+    });
+  }
+
+  async function handleCreateCandidate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (access?.kind !== "allowed" || candidateSubmitting) {
+      return;
+    }
+
+    const validated = buildCreateCandidatePayload({
+      fullName: candidateName,
+      email: candidateEmail,
+      phone: candidatePhone,
+    });
+    if (!validated.ok) {
+      setCandidateFormError(validated.message);
+      setCandidateFieldErrors(validated.fields);
+      return;
+    }
+
+    setCandidateSubmitting(true);
+    setCandidateFormError(null);
+    setCandidateFieldErrors({});
+    setFeedback(null);
+    const activeOrgAtCall = access.organizationId;
+
+    const result = await apiRequest<ApplicationItem>(`/jobs/${jobId}/candidates`, {
+      method: "POST",
+      body: validated.data,
+      context: "interview-manage",
+    });
+    setCandidateSubmitting(false);
+
+    if (session.kind !== "ready" || session.me.activeOrganization?.organizationId !== activeOrgAtCall) {
+      return;
+    }
+    if (!result.ok) {
+      if (result.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setCandidateFormError(result.error.message);
+      setCandidateFieldErrors(result.error.fields);
+      return;
+    }
+
+    setCandidateName("");
+    setCandidateEmail("");
+    setCandidatePhone("");
+    setApplications((prev) => [result.data, ...prev.filter((a) => a.id !== result.data.id)]);
+    setFeedback({
+      kind: "success",
+      message: `${result.data.candidate.fullName} vakansiyaga qo'shildi.`,
+    });
+  }
+
+  async function handleScheduleInterview(applicationId: string) {
+    if (access?.kind !== "allowed" || pendingActionId !== null) {
+      return;
+    }
+    const targetApp = applications.find((a) => a.id === applicationId);
+    setPendingActionId(applicationId);
+    setFeedback(null);
+    const activeOrgAtCall = access.organizationId;
+
+    const result = await apiRequest<CreateInterviewSessionResponse>(
+      `/applications/${applicationId}/interviews`,
+      {
+        method: "POST",
+        body: {},
+        context: "interview-manage",
+      },
+    );
+    setPendingActionId(null);
+
+    if (session.kind !== "ready" || session.me.activeOrganization?.organizationId !== activeOrgAtCall) {
+      return;
+    }
+    if (!result.ok) {
+      if (result.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setFeedback({ kind: "error", message: result.error.message });
+      return;
+    }
+
+    setApplications((prev) =>
+      prev.map((a) => (a.id === applicationId ? { ...a, latestInterview: result.data.interview } : a)),
+    );
+    setCopiedInvite(false);
+    setIssuedInvite({
+      candidateEmail: targetApp?.candidate.email ?? "",
+      inviteUrl: result.data.inviteUrl,
+    });
+    setReloadNonce((n) => n + 1);
+    setFeedback({
+      kind: "success",
+      message: "Suhbat sessiyasi va bir martalik havola yaratildi.",
+    });
+  }
+
+  async function handleReissueInvite(interviewId: string) {
+    if (access?.kind !== "allowed" || pendingActionId !== null) {
+      return;
+    }
+    const targetApp = applications.find((a) => a.latestInterview?.id === interviewId);
+    setPendingActionId(interviewId);
+    setFeedback(null);
+    const activeOrgAtCall = access.organizationId;
+
+    const result = await apiRequest<CreateInterviewSessionResponse>(
+      `/interviews/${interviewId}/invitations`,
+      {
+        method: "POST",
+        body: {},
+        context: "interview-manage",
+      },
+    );
+    setPendingActionId(null);
+
+    if (session.kind !== "ready" || session.me.activeOrganization?.organizationId !== activeOrgAtCall) {
+      return;
+    }
+    if (!result.ok) {
+      if (result.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setFeedback({ kind: "error", message: result.error.message });
+      return;
+    }
+
+    setApplications((prev) =>
+      prev.map((a) => (a.latestInterview?.id === interviewId ? { ...a, latestInterview: result.data.interview } : a)),
+    );
+    setCopiedInvite(false);
+    setIssuedInvite({
+      candidateEmail: targetApp?.candidate.email ?? "",
+      inviteUrl: result.data.inviteUrl,
+    });
+    setFeedback({
+      kind: "success",
+      message: "Yangi suhbat havolasi yaratildi (oldingisi bekor qilindi).",
+    });
+  }
+
+  async function handleCancelInterview(interviewId: string) {
+    if (access?.kind !== "allowed" || pendingActionId !== null) {
+      return;
+    }
+    setPendingActionId(interviewId);
+    setFeedback(null);
+    const activeOrgAtCall = access.organizationId;
+
+    const result = await apiRequest<InterviewSummary>(`/interviews/${interviewId}/cancel`, {
+      method: "POST",
+      context: "interview-manage",
+    });
+    setPendingActionId(null);
+
+    if (session.kind !== "ready" || session.me.activeOrganization?.organizationId !== activeOrgAtCall) {
+      return;
+    }
+    if (!result.ok) {
+      if (result.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setFeedback({ kind: "error", message: result.error.message });
+      return;
+    }
+
+    setApplications((prev) =>
+      prev.map((a) => (a.latestInterview?.id === interviewId ? { ...a, latestInterview: result.data } : a)),
+    );
+    setIssuedInvite(null);
+    setFeedback({
+      kind: "success",
+      message: "Suhbat bekor qilindi.",
+    });
+  }
+
+  async function handleCopyInviteUrl() {
+    if (!issuedInvite?.inviteUrl || typeof navigator === "undefined" || !navigator.clipboard) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(issuedInvite.inviteUrl);
+      setCopiedInvite(true);
+    } catch {
+      setCopiedInvite(false);
+    }
   }
 
   if (session.kind === "loading") {
@@ -452,6 +793,65 @@ export function VacancyDetailWorkspace({ jobId }: { jobId: string }) {
                 onRemoveCriterion={(idx) => setCriteria((prev) => prev.filter((_, i) => i !== idx))}
                 onSubmit={(event) => void handleSaveScorecard(event)}
               />
+
+              <QuestionsEditorCard
+                scorecard={detailState.job.scorecard}
+                savedCriteria={detailState.job.scorecard?.criteria ?? []}
+                canWrite={access.capabilities.canWriteJobs}
+                questions={questions}
+                saving={questionsSaving}
+                formError={questionsFormError}
+                fieldErrors={questionsFieldErrors}
+                onAddQuestion={() => {
+                  draftCounterRef.current += 1;
+                  setQuestions((prev) => [
+                    ...prev,
+                    {
+                      key: `new-q-${draftCounterRef.current}`,
+                      promptText: "",
+                      guidanceText: "",
+                      maxAnswerSeconds: "120",
+                      criterionId: "",
+                    },
+                  ]);
+                }}
+                onUpdateQuestion={(idx, patch) =>
+                  setQuestions((prev) => prev.map((q, i) => (i === idx ? { ...q, ...patch } : q)))
+                }
+                onMoveQuestion={(idx, dir) => setQuestions((prev) => moveItem(prev, idx, dir))}
+                onRemoveQuestion={(idx) => setQuestions((prev) => prev.filter((_, i) => i !== idx))}
+                onSubmit={(event) => void handleSaveQuestions(event)}
+              />
+
+              {access.capabilities.canReadApplications ? (
+                <CandidateInvitationsCard
+                  job={detailState.job}
+                  status={appsStatus}
+                  applications={applications}
+                  canWriteCandidates={access.capabilities.canWriteCandidates}
+                  canScheduleInterviews={access.capabilities.canScheduleInterviews}
+                  candidateName={candidateName}
+                  candidateEmail={candidateEmail}
+                  candidatePhone={candidatePhone}
+                  candidateSubmitting={candidateSubmitting}
+                  candidateFormError={candidateFormError}
+                  candidateFieldErrors={candidateFieldErrors}
+                  pendingActionId={pendingActionId}
+                  issuedInvite={issuedInvite}
+                  copiedInvite={copiedInvite}
+                  listError={appsError}
+                  onCandidateNameChange={setCandidateName}
+                  onCandidateEmailChange={setCandidateEmail}
+                  onCandidatePhoneChange={setCandidatePhone}
+                  onCreateCandidate={(event) => void handleCreateCandidate(event)}
+                  onScheduleInterview={(appId) => void handleScheduleInterview(appId)}
+                  onReissueInvite={(ivId) => void handleReissueInvite(ivId)}
+                  onCancelInterview={(ivId) => void handleCancelInterview(ivId)}
+                  onCopyInviteUrl={() => void handleCopyInviteUrl()}
+                  onDismissInviteUrl={() => setIssuedInvite(null)}
+                  onRefresh={() => setReloadAppsNonce((n) => n + 1)}
+                />
+              ) : null}
             </>
           ) : null}
         </>

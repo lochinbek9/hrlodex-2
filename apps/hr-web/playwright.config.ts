@@ -13,15 +13,18 @@ import { defineConfig, devices } from "@playwright/test";
  * Tests register synthetic users (@example.test); never point them at real data.
  */
 const baseURL = process.env.E2E_BASE_URL ?? "http://localhost:3101";
+const candidateBaseURL = process.env.E2E_CANDIDATE_BASE_URL ?? "http://localhost:3102";
 const apiURL = process.env.E2E_API_URL ?? "http://localhost:4100/api/v1";
 const apiPort = new URL(apiURL).port || "4100";
 const webPort = new URL(baseURL).port || "3101";
+const candidateWebPort = new URL(candidateBaseURL).port || "3102";
 
 const databaseUrl = process.env.E2E_DATABASE_URL ?? process.env.TEST_DATABASE_URL;
 const redisUrl = process.env.E2E_REDIS_URL ?? process.env.TEST_REDIS_URL;
 const manageServers = Boolean(databaseUrl && redisUrl) && process.env.E2E_EXTERNAL_SERVERS !== "1";
 
 const apiEntry = resolve(import.meta.dirname, "../api/dist/main.js");
+const candidateWebDir = resolve(import.meta.dirname, "../candidate-web");
 
 export default defineConfig({
   testDir: "./e2e",
@@ -47,13 +50,27 @@ export default defineConfig({
             DATABASE_URL: databaseUrl!,
             REDIS_URL: redisUrl!,
             HR_WEB_ORIGIN: new URL(baseURL).origin,
-            CANDIDATE_WEB_ORIGIN: "http://localhost:3102",
+            CANDIDATE_WEB_ORIGIN: new URL(candidateBaseURL).origin,
           },
         },
         {
           command: `./node_modules/.bin/next build && ./node_modules/.bin/next start --port ${webPort}`,
           cwd: import.meta.dirname,
           url: `${baseURL}/login`,
+          reuseExistingServer: false,
+          timeout: 120_000,
+          env: {
+            ...process.env,
+            NODE_ENV: "production",
+            NEXT_TELEMETRY_DISABLED: "1",
+            NEXT_PUBLIC_API_URL: apiURL,
+            API_INTERNAL_URL: apiURL,
+          },
+        },
+        {
+          command: `./node_modules/.bin/next build && ./node_modules/.bin/next start --port ${candidateWebPort}`,
+          cwd: candidateWebDir,
+          url: candidateBaseURL,
           reuseExistingServer: false,
           timeout: 120_000,
           env: {

@@ -124,7 +124,7 @@ describe("access policy coverage (B1.4b)", () => {
         for (const name of Object.getOwnPropertyNames(controller.prototype)) {
           const handler = controller.prototype[name];
           if (name === "constructor" || typeof handler !== "function" || Reflect.getMetadata("path", handler) === undefined) continue;
-          const policies = ["hrlodex:isPublic", "hrlodex:userScoped", "hrlodex:permission"].filter(
+          const policies = ["hrlodex:isPublic", "hrlodex:userScoped", "hrlodex:candidateInterview", "hrlodex:permission"].filter(
             (key) => Reflect.getMetadata(key, handler) !== undefined || Reflect.getMetadata(key, controller) !== undefined,
           );
           routes.push({ route: `${controller.name}.${name}`, policies });

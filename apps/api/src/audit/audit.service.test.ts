@@ -50,6 +50,22 @@ describe("AuditService", () => {
       result: "success",
     });
     expect(rows).toHaveLength(1);
+    await service.record(tx, {
+      organizationId: "o",
+      actorUserId: null,
+      actorCandidateAccountId: "cand-1",
+      action: "interview.consent",
+      resourceType: "consent",
+      resourceId: "int-1",
+      result: "success",
+      metadata: { locale: "uz-Latn" },
+    });
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({
+      actorUserId: null,
+      actorCandidateAccountId: "cand-1",
+      action: "interview.consent",
+    });
     await expect(
       service.record(tx, {
         organizationId: "o",
@@ -60,6 +76,6 @@ describe("AuditService", () => {
         metadata: { token: "abc" },
       }),
     ).rejects.toThrow();
-    expect(rows).toHaveLength(1);
+    expect(rows).toHaveLength(2);
   });
 });

@@ -1,17 +1,20 @@
 import { Body, Controller, Get, Param, Patch, Post, Put, Query } from "@nestjs/common";
 import {
   type CreateJobRequest,
+  type InterviewQuestionsResponse,
   type JobDetail,
   type JobIdParams,
   type JobListResponse,
   type ListJobsQuery,
   type ScorecardResponse,
   type UpdateJobRequest,
+  type UpsertInterviewQuestionsRequest,
   type UpsertScorecardRequest,
   createJobRequestSchema,
   jobIdParamsSchema,
   listJobsQuerySchema,
   updateJobRequestSchema,
+  upsertInterviewQuestionsRequestSchema,
   upsertScorecardRequestSchema,
 } from "@hrlodex/contracts";
 import { CurrentAuth, RequirePermission, requireOrganization } from "../auth/decorators.js";
@@ -84,5 +87,24 @@ export class JobsController {
     @Body(new ZodValidationPipe(upsertScorecardRequestSchema)) body: UpsertScorecardRequest,
   ): Promise<ScorecardResponse> {
     return this.jobs.upsertScorecard(requireOrganization(auth), params.id, body);
+  }
+
+  @RequirePermission("jobs.read")
+  @Get(":id/questions")
+  getQuestions(
+    @CurrentAuth() auth: AuthContext,
+    @Param(new ZodValidationPipe(jobIdParamsSchema)) params: JobIdParams,
+  ): Promise<InterviewQuestionsResponse> {
+    return this.jobs.getQuestions(requireOrganization(auth), params.id);
+  }
+
+  @RequirePermission("jobs.write")
+  @Put(":id/questions")
+  upsertQuestions(
+    @CurrentAuth() auth: AuthContext,
+    @Param(new ZodValidationPipe(jobIdParamsSchema)) params: JobIdParams,
+    @Body(new ZodValidationPipe(upsertInterviewQuestionsRequestSchema)) body: UpsertInterviewQuestionsRequest,
+  ): Promise<InterviewQuestionsResponse> {
+    return this.jobs.upsertQuestions(requireOrganization(auth), params.id, body);
   }
 }

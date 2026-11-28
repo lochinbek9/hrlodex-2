@@ -21,6 +21,7 @@ type OrgAuth = AuthContext & { organizationId: string };
 export interface AuditEvent {
   organizationId: string;
   actorUserId: string | null;
+  actorCandidateAccountId?: string | null;
   action: AuditAction;
   resourceType: AuditResourceType;
   resourceId?: string | null;
@@ -97,6 +98,7 @@ export class AuditService {
       data: {
         organizationId: event.organizationId,
         actorUserId: event.actorUserId,
+        actorCandidateAccountId: event.actorCandidateAccountId ?? null,
         action: event.action,
         resourceType: event.resourceType,
         resourceId: event.resourceId ?? null,

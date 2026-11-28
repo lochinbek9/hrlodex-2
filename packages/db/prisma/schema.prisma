@@ -81,8 +81,19 @@ enum ConsentScope {
 
 enum InterviewStatus {
   SCHEDULED
+  CREATED
+  INVITED
+  CONSENTED
+  IN_PROGRESS
+  SUBMITTED
+  TRANSCRIBING
+  TRANSCRIBED
+  ASSESSING
+  READY_FOR_REVIEW
   COMPLETED
   CANCELLED
+  EXPIRED
+  PROCESSING_FAILED
 }
 
 enum TranscriptKind {
@@ -148,8 +159,8 @@ model CandidateAccount {
   @@map("candidate_accounts")
 }
 
-/// Server-side session. HR sessions have userId, candidate sessions have candidateAccountId,
-/// never both (CHECK constraint sessions_owner_check in migration b1_auth_rls).
+/// Server-side session. HR sessions have userId; candidate interview sessions have
+/// candidateAccountId + scopedOrganizationId + scopedInterviewId, never both (sessions_owner_check).
 model Session {
   id                   String          @id @default(uuid(7)) @db.Uuid
   audience             SessionAudience
@@ -157,6 +168,9 @@ model Session {
   candidateAccountId   String?         @map("candidate_account_id") @db.Uuid
   /// HR only: organization the session works in. Membership is re-checked on every request.
   activeOrganizationId String?         @map("active_organization_id") @db.Uuid
+  /// Candidate only: tenant organization and single interview this session may access.
+  scopedOrganizationId String?         @map("scoped_organization_id") @db.Uuid
+  scopedInterviewId    String?         @map("scoped_interview_id") @db.Uuid
   /// SHA-256 of the session token. The raw token is only in the httpOnly cookie.
   tokenHash            String          @unique @map("token_hash")
   expiresAt            DateTime        @map("expires_at")
@@ -165,10 +179,12 @@ model Session {
 
   user               User?             @relation(fields: [userId], references: [id], onDelete: Cascade)
   candidateAccount   CandidateAccount? @relation(fields: [candidateAccountId], references: [id], onDelete: Cascade)
-  activeOrganization Organization?     @relation(fields: [activeOrganizationId], references: [id], onDelete: SetNull)
+  activeOrganization Organization?     @relation("SessionActiveOrganization", fields: [activeOrganizationId], references: [id], onDelete: SetNull)
+  scopedOrganization Organization?     @relation("SessionScopedOrganization", fields: [scopedOrganizationId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([candidateAccountId])
+  @@index([scopedInterviewId])
   @@map("sessions")
 }
 
@@ -179,7 +195,8 @@ model Organization {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
-  sessions              Session[]
+  sessions              Session[]              @relation("SessionActiveOrganization")
+  candidateSessions     Session[]              @relation("SessionScopedOrganization")
   memberships           Membership[]
   invitations           Invitation[]
   jobs                  Job[]
@@ -196,7 +213,9 @@ model Organization {
   consents              Consent[]
   scorecards            Scorecard[]
   scorecardCriteria     ScorecardCriterion[]
+  interviewQuestions    InterviewQuestion[]
   interviews            Interview[]
+  interviewInvitations  InterviewInvitation[]
   interviewParticipants InterviewParticipant[]
   recordings            Recording[]
   transcripts           Transcript[]
@@ -532,6 +551,7 @@ model Scorecard {
   organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   job          Job                  @relation(fields: [jobId, organizationId], references: [id, organizationId], onDelete: Cascade)
   criteria     ScorecardCriterion[]
+  questions    InterviewQuestion[]
   interviews   Interview[]
   reports      InterviewReport[]
 
@@ -554,9 +574,10 @@ model ScorecardCriterion {
   scaleMax         Int     @default(5) @map("scale_max")
   position         Int
 
-  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  scorecard      Scorecard       @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Cascade)
-  jobRequirement JobRequirement? @relation(fields: [jobRequirementId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  organization   Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  scorecard      Scorecard           @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  jobRequirement JobRequirement?     @relation(fields: [jobRequirementId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  questions      InterviewQuestion[]
   scores         ReportScore[]
 
   @@unique([id, organizationId])
@@ -564,20 +585,51 @@ model ScorecardCriterion {
   @@map("scorecard_criteria")
 }
 
+/// Deterministic HR-configured interview question belonging to one Scorecard version.
+model InterviewQuestion {
+  id               String   @id @default(uuid(7)) @db.Uuid
+  organizationId   String   @map("organization_id") @db.Uuid
+  scorecardId      String   @map("scorecard_id") @db.Uuid
+  criterionId      String?  @map("criterion_id") @db.Uuid
+  promptText       String   @map("prompt_text")
+  guidanceText     String?  @map("guidance_text")
+  maxAnswerSeconds Int      @default(120) @map("max_answer_seconds")
+  position         Int
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  scorecard    Scorecard           @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  criterion    ScorecardCriterion? @relation(fields: [criterionId, organizationId], references: [id, organizationId], onDelete: Restrict)
+
+  @@unique([id, organizationId])
+  @@unique([scorecardId, position])
+  @@index([organizationId, scorecardId])
+  @@map("interview_questions")
+}
+
 model Interview {
-  id               String          @id @default(uuid(7)) @db.Uuid
-  organizationId   String          @map("organization_id") @db.Uuid
-  applicationId    String          @map("application_id") @db.Uuid
-  scorecardId      String          @map("scorecard_id") @db.Uuid
-  scheduledStartAt DateTime        @map("scheduled_start_at")
-  status           InterviewStatus @default(SCHEDULED)
-  createdById      String          @map("created_by_id") @db.Uuid
-  createdAt        DateTime        @default(now()) @map("created_at")
-  updatedAt        DateTime        @updatedAt @map("updated_at")
+  id                      String          @id @default(uuid(7)) @db.Uuid
+  organizationId          String          @map("organization_id") @db.Uuid
+  applicationId           String          @map("application_id") @db.Uuid
+  scorecardId             String          @map("scorecard_id") @db.Uuid
+  scheduledStartAt        DateTime?       @map("scheduled_start_at")
+  status                  InterviewStatus @default(SCHEDULED)
+  locale                  String          @default("uz-Latn")
+  currentQuestionPosition Int             @default(1) @map("current_question_position")
+  expiresAt               DateTime?       @map("expires_at")
+  consentedAt             DateTime?       @map("consented_at")
+  startedAt               DateTime?       @map("started_at")
+  submittedAt             DateTime?       @map("submitted_at")
+  completedAt             DateTime?       @map("completed_at")
+  cancelledAt             DateTime?       @map("cancelled_at")
+  createdById             String          @map("created_by_id") @db.Uuid
+  createdAt               DateTime        @default(now()) @map("created_at")
+  updatedAt               DateTime        @updatedAt @map("updated_at")
 
   organization Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   application  Application            @relation(fields: [applicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
   scorecard    Scorecard              @relation(fields: [scorecardId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  invitations  InterviewInvitation[]
   participants InterviewParticipant[]
   recordings   Recording[]
   reports      InterviewReport[]
@@ -586,6 +638,27 @@ model Interview {
   @@unique([id, organizationId])
   @@index([organizationId, applicationId])
   @@map("interviews")
+}
+
+/// One-time expiring candidate access token for a single Interview. Only SHA-256(token) is stored.
+model InterviewInvitation {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  interviewId    String    @map("interview_id") @db.Uuid
+  email          String
+  tokenHash      String    @unique @map("token_hash")
+  expiresAt      DateTime  @map("expires_at")
+  claimedAt      DateTime? @map("claimed_at")
+  revokedAt      DateTime? @map("revoked_at")
+  invitedById    String    @map("invited_by_id") @db.Uuid
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  interview    Interview    @relation(fields: [interviewId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@unique([id, organizationId])
+  @@index([organizationId, interviewId])
+  @@map("interview_invitations")
 }
 
 model InterviewParticipant {

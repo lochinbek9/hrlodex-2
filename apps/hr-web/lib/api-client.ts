@@ -22,6 +22,8 @@ export type ApiContext =
   | "invite-revoke"
   | "vacancy-manage"
   | "scorecard-manage"
+  | "questions-manage"
+  | "interview-manage"
   | "default";
 
 interface ErrorBody {
@@ -40,6 +42,8 @@ const FIELD_MESSAGES: Record<string, string> = {
   requirements: "Vakansiya talablari noto'g'ri kiritilgan.",
   name: "Mezonlar to'plami nomini to'g'ri kiriting.",
   criteria: "Kamida bitta to'g'ri baholash mezoni kiriting.",
+  questions: "Intervyu savollarini tekshiring.",
+  phone: "Telefon raqami noto'g'ri.",
 };
 
 /** Maps an API error response to a user-facing message. Never echoes server internals. */
@@ -70,16 +74,22 @@ export function describeApiError(status: number, body: unknown, context: ApiCont
     if (context === "member-manage") return { message: "Bu a'zoni boshqarish yoki ushbu rolni berish uchun ruxsat yo'q.", fields };
     if (context === "invite-create") return { message: "Ushbu rol bilan taklif yuborish uchun ruxsat yo'q.", fields };
     if (context === "invite-revoke") return { message: "Ushbu taklifni bekor qilish uchun ruxsat yo'q.", fields };
-    if (context === "vacancy-manage" || context === "scorecard-manage") {
-      return { message: "Vakansiya yoki baholash mezonlarini boshqarish uchun ruxsat yo'q.", fields };
+    if (context === "vacancy-manage" || context === "scorecard-manage" || context === "questions-manage") {
+      return { message: "Vakansiya, mezonlar yoki savollarni boshqarish uchun ruxsat yo'q.", fields };
+    }
+    if (context === "interview-manage") {
+      return { message: "Nomzodlar va suhbatlarni boshqarish uchun ruxsat yo'q.", fields };
     }
     return { message: "Bu amal uchun ruxsat yo'q.", fields };
   }
   if (status === 404) {
     if (context === "member-manage") return { message: "A'zo topilmadi yoki allaqachon o'chirilgan.", fields };
     if (context === "invite-revoke") return { message: "Taklif topilmadi.", fields };
-    if (context === "vacancy-manage" || context === "scorecard-manage") {
+    if (context === "vacancy-manage" || context === "scorecard-manage" || context === "questions-manage") {
       return { message: "Vakansiya topilmadi.", fields };
+    }
+    if (context === "interview-manage") {
+      return { message: "Ariza yoki suhbat topilmadi.", fields };
     }
     return { message: "Topilmadi.", fields };
   }
@@ -98,6 +108,25 @@ export function describeApiError(status: number, body: unknown, context: ApiCont
     }
     if (context === "invite-revoke") {
       return { message: "Taklif allaqachon qabul qilingan, bekor qilingan yoki muddati tugagan.", fields };
+    }
+    if (context === "questions-manage") {
+      return { message: "Intervyu savollarini saqlashdan oldin baholash mezonlarini yarating.", fields };
+    }
+    if (context === "interview-manage") {
+      const lower = typeof parsed.message === "string" ? parsed.message.toLowerCase() : "";
+      if (lower.includes("already has an application")) {
+        return { message: "Ushbu nomzod bu vakansiyaga allaqachon qo'shilgan.", fields };
+      }
+      if (lower.includes("published")) {
+        return { message: "Suhbat yaratish uchun vakansiya 'E'lon qilingan' holatda bo'lishi kerak.", fields };
+      }
+      if (lower.includes("criterion") || lower.includes("question")) {
+        return { message: "Suhbat yaratishdan oldin kamida bitta mezon va bitta savol saqlang.", fields };
+      }
+      if (lower.includes("active interview")) {
+        return { message: "Ushbu nomzod uchun faol suhbat allaqachon mavjud.", fields };
+      }
+      return { message: "Joriy holatda bu amalni bajarib bo'lmaydi.", fields };
     }
     return { message: "Ziddiyat: bu yozuv allaqachon mavjud.", fields };
   }

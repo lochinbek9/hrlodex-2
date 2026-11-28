@@ -1,6 +1,9 @@
-import { BadRequestException, Inject, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from "@nestjs/common";
 import type {
   CreateJobRequest,
+  InterviewQuestionInput,
+  InterviewQuestionItem,
+  InterviewQuestionsResponse,
   JobDetail,
   JobListResponse,
   JobRequirementInput,
@@ -14,16 +17,17 @@ import type {
   ScorecardDetail,
   ScorecardResponse,
   UpdateJobRequest,
+  UpsertInterviewQuestionsRequest,
   UpsertScorecardRequest,
 } from "@hrlodex/contracts";
-import { type Prisma, type PrismaClient, type TenantTx, withTenantContext } from "@hrlodex/db";
+import { type Prisma, type PrismaClient, type TenantTx, uuidv7, withTenantContext } from "@hrlodex/db";
 import { AuditService } from "../audit/audit.service.js";
 import type { AuthContext } from "../common/http.js";
 import { PRISMA } from "../database/database.module.js";
 
 type OrgAuth = AuthContext & { organizationId: string };
 
-/** Matches default stages seeded in packages/db/prisma/seed.ts so future Applications have valid stages. */
+/** Matches default stages seeded in packages/db/prisma/seed.ts so Applications have valid stages. */
 const DEFAULT_PIPELINE_STAGES = ["Yangi", "Saralash", "Intervyu", "Taklif", "Yakunlangan"] as const;
 
 interface RequirementRow {
@@ -46,6 +50,16 @@ interface CriterionRow {
   jobRequirementId: string | null;
 }
 
+interface QuestionRow {
+  id: string;
+  promptText: string;
+  guidanceText: string | null;
+  maxAnswerSeconds: number;
+  position: number;
+  criterionId: string | null;
+  createdAt: Date;
+}
+
 interface ScorecardRow {
   id: string;
   jobId: string;
@@ -54,6 +68,7 @@ interface ScorecardRow {
   version: number;
   createdAt: Date;
   criteria: CriterionRow[];
+  questions: QuestionRow[];
   _count: {
     interviews: number;
     reports: number;
@@ -91,6 +106,18 @@ const SCORECARD_DETAIL_SELECT = {
       scaleMax: true,
       position: true,
       jobRequirementId: true,
+    },
+  },
+  questions: {
+    orderBy: [{ position: "asc" }, { id: "asc" }],
+    select: {
+      id: true,
+      promptText: true,
+      guidanceText: true,
+      maxAnswerSeconds: true,
+      position: true,
+      criterionId: true,
+      createdAt: true,
     },
   },
   _count: {
@@ -152,6 +179,18 @@ function toCriterionItem(row: CriterionRow): ScorecardCriterionItem {
   };
 }
 
+export function toQuestionItem(row: QuestionRow): InterviewQuestionItem {
+  return {
+    id: row.id,
+    promptText: row.promptText,
+    guidanceText: row.guidanceText,
+    maxAnswerSeconds: row.maxAnswerSeconds,
+    position: row.position,
+    criterionId: row.criterionId,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
 function toScorecardDetail(row: ScorecardRow): ScorecardDetail {
   return {
     id: row.id,
@@ -162,6 +201,7 @@ function toScorecardDetail(row: ScorecardRow): ScorecardDetail {
     isLocked: row._count.interviews > 0 || row._count.reports > 0,
     createdAt: row.createdAt.toISOString(),
     criteria: row.criteria.map(toCriterionItem),
+    questions: row.questions.map(toQuestionItem),
   };
 }
 
@@ -218,6 +258,26 @@ function isScorecardUnchanged(existing: ScorecardRow, incoming: UpsertScorecardR
       cur.scaleMin !== next.scaleMin ||
       cur.scaleMax !== next.scaleMax ||
       cur.jobRequirementId !== next.jobRequirementId ||
+      cur.position !== i + 1
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areQuestionsUnchanged(existing: QuestionRow[], incoming: InterviewQuestionInput[]): boolean {
+  if (existing.length !== incoming.length) {
+    return false;
+  }
+  for (let i = 0; i < existing.length; i++) {
+    const cur = existing[i]!;
+    const next = incoming[i]!;
+    if (
+      cur.promptText !== next.promptText ||
+      cur.guidanceText !== next.guidanceText ||
+      cur.maxAnswerSeconds !== next.maxAnswerSeconds ||
+      cur.criterionId !== next.criterionId ||
       cur.position !== i + 1
     ) {
       return false;
@@ -408,7 +468,6 @@ export class JobsService {
         const removedIds = current.requirements.filter((r) => !keptIds.has(r.id)).map((r) => r.id);
 
         if (removedIds.length > 0) {
-          // Unlink any scorecard criteria referencing removed requirements so snapshotted criteria remain intact.
           await tx.scorecardCriterion.updateMany({
             where: {
               organizationId,
@@ -548,6 +607,17 @@ export class JobsService {
         select: SCORECARD_DETAIL_SELECT,
       });
 
+      const currentCriterionIds = new Set(latest?.criteria.map((c) => c.id) ?? []);
+      for (const criterion of input.criteria) {
+        if (criterion.id !== undefined && !currentCriterionIds.has(criterion.id)) {
+          throw new BadRequestException({
+            statusCode: 400,
+            message: "Validation failed",
+            issues: [{ path: "criteria", message: "criterion id does not belong to the active scorecard" }],
+          });
+        }
+      }
+
       if (latest && isScorecardUnchanged(latest, input)) {
         return { scorecard: toScorecardDetail(latest) };
       }
@@ -571,6 +641,44 @@ export class JobsService {
           select: { id: true },
         });
         targetScorecardId = created.id;
+
+        const oldToNewCriterionId = new Map<string, string>();
+        for (let i = 0; i < input.criteria.length; i++) {
+          const criterion = input.criteria[i]!;
+          const newId = uuidv7();
+          if (criterion.id !== undefined) {
+            oldToNewCriterionId.set(criterion.id, newId);
+          }
+          await tx.scorecardCriterion.create({
+            data: {
+              id: newId,
+              organizationId,
+              scorecardId: targetScorecardId,
+              jobRequirementId: criterion.jobRequirementId,
+              name: criterion.name,
+              description: criterion.description,
+              weight: criterion.weight,
+              scaleMin: criterion.scaleMin,
+              scaleMax: criterion.scaleMax,
+              position: i + 1,
+            },
+          });
+        }
+
+        // Carry forward existing deterministic questions onto the new scorecard version so questions are not lost.
+        if (latest && latest.questions.length > 0) {
+          await tx.interviewQuestion.createMany({
+            data: latest.questions.map((q) => ({
+              organizationId,
+              scorecardId: targetScorecardId,
+              criterionId: q.criterionId ? (oldToNewCriterionId.get(q.criterionId) ?? null) : null,
+              promptText: q.promptText,
+              guidanceText: q.guidanceText,
+              maxAnswerSeconds: q.maxAnswerSeconds,
+              position: q.position,
+            })),
+          });
+        }
       } else {
         targetVersion = latest.version;
         createdNewVersion = false;
@@ -582,24 +690,60 @@ export class JobsService {
             description: input.description,
           },
         });
-        await tx.scorecardCriterion.deleteMany({
-          where: { organizationId, scorecardId: latest.id },
-        });
-      }
 
-      await tx.scorecardCriterion.createMany({
-        data: input.criteria.map((criterion, index) => ({
-          organizationId,
-          scorecardId: targetScorecardId,
-          jobRequirementId: criterion.jobRequirementId,
-          name: criterion.name,
-          description: criterion.description,
-          weight: criterion.weight,
-          scaleMin: criterion.scaleMin,
-          scaleMax: criterion.scaleMax,
-          position: index + 1,
-        })),
-      });
+        const keptIds = new Set(input.criteria.flatMap((c) => (c.id !== undefined ? [c.id] : [])));
+        const removedIds = latest.criteria.filter((c) => !keptIds.has(c.id)).map((c) => c.id);
+        if (removedIds.length > 0) {
+          await tx.interviewQuestion.updateMany({
+            where: {
+              organizationId,
+              scorecardId: latest.id,
+              criterionId: { in: removedIds },
+            },
+            data: { criterionId: null },
+          });
+          await tx.scorecardCriterion.deleteMany({
+            where: {
+              organizationId,
+              scorecardId: latest.id,
+              id: { in: removedIds },
+            },
+          });
+        }
+
+        for (let i = 0; i < input.criteria.length; i++) {
+          const criterion = input.criteria[i]!;
+          const position = i + 1;
+          if (criterion.id !== undefined) {
+            await tx.scorecardCriterion.update({
+              where: { id: criterion.id },
+              data: {
+                jobRequirementId: criterion.jobRequirementId,
+                name: criterion.name,
+                description: criterion.description,
+                weight: criterion.weight,
+                scaleMin: criterion.scaleMin,
+                scaleMax: criterion.scaleMax,
+                position,
+              },
+            });
+          } else {
+            await tx.scorecardCriterion.create({
+              data: {
+                organizationId,
+                scorecardId: latest.id,
+                jobRequirementId: criterion.jobRequirementId,
+                name: criterion.name,
+                description: criterion.description,
+                weight: criterion.weight,
+                scaleMin: criterion.scaleMin,
+                scaleMax: criterion.scaleMax,
+                position,
+              },
+            });
+          }
+        }
+      }
 
       await this.audit.record(tx, {
         organizationId,
@@ -621,6 +765,169 @@ export class JobsService {
         select: SCORECARD_DETAIL_SELECT,
       });
       return { scorecard: toScorecardDetail(saved) };
+    });
+  }
+
+  async getQuestions(auth: OrgAuth, jobId: string): Promise<InterviewQuestionsResponse> {
+    const { organizationId } = auth;
+    const row = await withTenantContext(this.prisma, { organizationId, userId: auth.userId }, (tx) =>
+      tx.job.findFirst({
+        where: { id: jobId, organizationId },
+        select: {
+          id: true,
+          scorecards: {
+            orderBy: { version: "desc" },
+            take: 1,
+            select: SCORECARD_DETAIL_SELECT,
+          },
+        },
+      }),
+    );
+    if (!row) {
+      throw new NotFoundException("Job not found");
+    }
+    const latest = row.scorecards[0];
+    if (!latest) {
+      return { scorecardId: null, version: null, isLocked: false, questions: [] };
+    }
+    return {
+      scorecardId: latest.id,
+      version: latest.version,
+      isLocked: latest._count.interviews > 0 || latest._count.reports > 0,
+      questions: latest.questions.map(toQuestionItem),
+    };
+  }
+
+  async upsertQuestions(
+    auth: OrgAuth,
+    jobId: string,
+    input: UpsertInterviewQuestionsRequest,
+  ): Promise<InterviewQuestionsResponse> {
+    const { organizationId } = auth;
+    return withTenantContext(this.prisma, { organizationId, userId: auth.userId }, async (tx) => {
+      const exists = await this.lockJobRow(tx, organizationId, jobId);
+      if (!exists) {
+        throw new NotFoundException("Job not found");
+      }
+
+      const latest = await tx.scorecard.findFirst({
+        where: { organizationId, jobId },
+        orderBy: { version: "desc" },
+        select: SCORECARD_DETAIL_SELECT,
+      });
+      if (!latest) {
+        throw new ConflictException("Configure evaluation criteria before saving interview questions");
+      }
+
+      const validCriterionIds = new Set(latest.criteria.map((c) => c.id));
+      for (const q of input.questions) {
+        if (q.criterionId !== null && !validCriterionIds.has(q.criterionId)) {
+          throw new BadRequestException({
+            statusCode: 400,
+            message: "Validation failed",
+            issues: [{ path: "questions", message: "question criterionId must belong to the active scorecard" }],
+          });
+        }
+      }
+
+      if (areQuestionsUnchanged(latest.questions, input.questions)) {
+        return {
+          scorecardId: latest.id,
+          version: latest.version,
+          isLocked: latest._count.interviews > 0 || latest._count.reports > 0,
+          questions: latest.questions.map(toQuestionItem),
+        };
+      }
+
+      const isLatestLocked = latest._count.interviews > 0 || latest._count.reports > 0;
+      let targetScorecardId = latest.id;
+      let targetVersion = latest.version;
+      let createdNewVersion = false;
+      const criterionIdRemap = new Map<string, string>();
+
+      if (isLatestLocked) {
+        targetVersion = latest.version + 1;
+        createdNewVersion = true;
+        const cloned = await tx.scorecard.create({
+          data: {
+            organizationId,
+            jobId,
+            name: latest.name,
+            description: latest.description,
+            version: targetVersion,
+          },
+          select: { id: true },
+        });
+        targetScorecardId = cloned.id;
+
+        for (const c of latest.criteria) {
+          const clonedCritId = uuidv7();
+          criterionIdRemap.set(c.id, clonedCritId);
+          await tx.scorecardCriterion.create({
+            data: {
+              id: clonedCritId,
+              organizationId,
+              scorecardId: targetScorecardId,
+              jobRequirementId: c.jobRequirementId,
+              name: c.name,
+              description: c.description,
+              weight: c.weight,
+              scaleMin: c.scaleMin,
+              scaleMax: c.scaleMax,
+              position: c.position,
+            },
+          });
+        }
+      } else {
+        await tx.interviewQuestion.deleteMany({
+          where: { organizationId, scorecardId: latest.id },
+        });
+      }
+
+      if (input.questions.length > 0) {
+        await tx.interviewQuestion.createMany({
+          data: input.questions.map((q, index) => ({
+            organizationId,
+            scorecardId: targetScorecardId,
+            criterionId:
+              q.criterionId === null
+                ? null
+                : isLatestLocked
+                  ? (criterionIdRemap.get(q.criterionId) ?? null)
+                  : q.criterionId,
+            promptText: q.promptText,
+            guidanceText: q.guidanceText,
+            maxAnswerSeconds: q.maxAnswerSeconds,
+            position: index + 1,
+          })),
+        });
+      }
+
+      await this.audit.record(tx, {
+        organizationId,
+        actorUserId: auth.userId,
+        action: "questions.upsert",
+        resourceType: "scorecard",
+        resourceId: targetScorecardId,
+        result: "success",
+        metadata: {
+          jobId,
+          version: targetVersion,
+          questionCount: input.questions.length,
+          createdNewVersion,
+        },
+      });
+
+      const saved = await tx.scorecard.findFirstOrThrow({
+        where: { id: targetScorecardId, organizationId },
+        select: SCORECARD_DETAIL_SELECT,
+      });
+      return {
+        scorecardId: saved.id,
+        version: saved.version,
+        isLocked: saved._count.interviews > 0 || saved._count.reports > 0,
+        questions: saved.questions.map(toQuestionItem),
+      };
     });
   }
 }

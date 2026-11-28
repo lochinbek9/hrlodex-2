@@ -14,6 +14,17 @@ export const auditActions = [
   "job.create",
   "job.update",
   "scorecard.upsert",
+  "questions.upsert",
+  "candidate.create",
+  "application.create",
+  "interview.create",
+  "interview.invite",
+  "interview.access",
+  "interview.consent",
+  "consent.withdraw",
+  "interview.start",
+  "interview.cancel",
+  "interview.expire",
 ] as const;
 export type AuditAction = (typeof auditActions)[number];
 
@@ -25,6 +36,11 @@ export const auditResourceTypes = [
   "membership",
   "job",
   "scorecard",
+  "candidate",
+  "application",
+  "interview",
+  "interview_invitation",
+  "consent",
 ] as const;
 export type AuditResourceType = (typeof auditResourceTypes)[number];
 

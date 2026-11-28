@@ -2,7 +2,7 @@
 
 - **Repository**: `hrlodex-2`
 - **Baseline Commit (`HEAD`)**: `7c8e7d06ad99acd35482121caa813fe2c897826b` (`main`)
-- **Status**: Approved (Product Owner decisions locked on 2026-11-28; `B2.1` active)
+- **Status**: Approved (Product Owner decisions locked on 2026-11-28; `B2.1` implemented at `22b06ef`; `B2.2` active)
 - **Document Location Note**: The repository previously contained only `README.md` at the root (referencing an external bootstrap document `HRLODEX_2_IMPLEMENTATION_PLAN.md`). `docs/product/CORE_INTERVIEW_MVP_PLAN.md` establishes the in-repository product/architecture documentation hierarchy recommended by the B2.0 specification.
 
 ---

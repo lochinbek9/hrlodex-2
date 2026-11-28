@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { headerValue, type HttpRequest } from "../common/http.js";
 
 export const HR_SESSION_COOKIE = "hrlodex_hr_session";
+export const CANDIDATE_SESSION_COOKIE = "hrlodex_candidate_session";
 /** Absolute session lifetime. A new login always issues a new token (no session fixation). */
 export const SESSION_TTL_SECONDS = 12 * 60 * 60;
 
@@ -49,4 +50,23 @@ export function sessionCookie(token: string, secure: boolean): string {
 
 export function clearSessionCookie(secure: boolean): string {
   return `${HR_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`;
+}
+
+export function candidateSessionCookie(token: string, maxAgeSeconds: number, secure: boolean): string {
+  const safeMaxAge = Math.max(1, Math.min(SESSION_TTL_SECONDS, Math.floor(maxAgeSeconds)));
+  const attributes = [
+    `${CANDIDATE_SESSION_COOKIE}=${token}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${safeMaxAge}`,
+  ];
+  if (secure) {
+    attributes.push("Secure");
+  }
+  return attributes.join("; ");
+}
+
+export function clearCandidateSessionCookie(secure: boolean): string {
+  return `${CANDIDATE_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`;
 }

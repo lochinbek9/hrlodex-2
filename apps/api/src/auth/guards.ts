@@ -13,8 +13,14 @@ import { headerValue, type HttpRequest } from "../common/http.js";
 import { API_ENV } from "../config/env.js";
 import { AuthService } from "./auth.service.js";
 import { decideAccess } from "./access-policy.js";
-import { IS_PUBLIC, REQUIRED_PERMISSION, type RequiredPermission, USER_SCOPED } from "./decorators.js";
-import { HR_SESSION_COOKIE, readCookie } from "./session-token.js";
+import {
+  CANDIDATE_INTERVIEW,
+  IS_PUBLIC,
+  REQUIRED_PERMISSION,
+  type RequiredPermission,
+  USER_SCOPED,
+} from "./decorators.js";
+import { CANDIDATE_SESSION_COOKIE, HR_SESSION_COOKIE, readCookie } from "./session-token.js";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -50,7 +56,10 @@ export class OriginGuard implements CanActivate {
   }
 }
 
-/** Requires a valid HR session on every endpoint not marked @Public(). */
+/**
+ * Resolves the appropriate session audience (`hrlodex_hr_session` on HR endpoints,
+ * `hrlodex_candidate_session` on `@CandidateInterview()` endpoints).
+ */
 @Injectable()
 export class AuthGuard implements CanActivate {
   constructor(
@@ -59,11 +68,23 @@ export class AuthGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC, [context.getHandler(), context.getClass()]);
+    const targets = [context.getHandler(), context.getClass()];
+    const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC, targets);
     if (isPublic) {
       return true;
     }
     const request = context.switchToHttp().getRequest<HttpRequest>();
+    const isCandidateInterview = this.reflector.getAllAndOverride<boolean>(CANDIDATE_INTERVIEW, targets);
+    if (isCandidateInterview) {
+      const token = readCookie(request, CANDIDATE_SESSION_COOKIE);
+      const candidateAuth = token ? await this.auth.resolveCandidateInterview(token) : null;
+      if (!candidateAuth) {
+        throw new UnauthorizedException("Candidate authentication required");
+      }
+      request.candidateAuth = candidateAuth;
+      return true;
+    }
+
     const token = readCookie(request, HR_SESSION_COOKIE);
     const auth = token ? await this.auth.resolve(token) : null;
     if (!auth) {
@@ -75,8 +96,8 @@ export class AuthGuard implements CanActivate {
 }
 
 /**
- * Runs after AuthGuard. Enforces the endpoint's access policy (@Public, @UserScoped or
- * @RequirePermission) against the role of the active organization. No policy -> 403.
+ * Runs after AuthGuard. Enforces the endpoint's access policy (@Public, @UserScoped,
+ * @CandidateInterview, or @RequirePermission). No policy or conflicting policies -> 403.
  */
 @Injectable()
 export class PermissionGuard implements CanActivate {
@@ -92,10 +113,12 @@ export class PermissionGuard implements CanActivate {
       {
         isPublic: this.reflector.getAllAndOverride<boolean>(IS_PUBLIC, targets),
         userScoped: this.reflector.getAllAndOverride<boolean>(USER_SCOPED, targets),
+        candidateInterview: this.reflector.getAllAndOverride<boolean>(CANDIDATE_INTERVIEW, targets),
         permission: required?.permission,
         allowsAssignedScope: required?.assignedScope,
       },
       request.auth,
+      request.candidateAuth,
     );
     switch (decision) {
       case "allow":

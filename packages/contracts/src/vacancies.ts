@@ -10,6 +10,10 @@ export const MIN_REQUIREMENT_WEIGHT = 1;
 export const MAX_REQUIREMENT_WEIGHT = 10;
 export const MAX_JOB_REQUIREMENTS = 30;
 export const MAX_SCORECARD_CRITERIA = 30;
+export const MAX_INTERVIEW_QUESTIONS = 25;
+export const MIN_ANSWER_SECONDS = 30;
+export const MAX_ANSWER_SECONDS = 300;
+export const DEFAULT_ANSWER_SECONDS = 120;
 
 export const jobIdSchema = z.uuid();
 
@@ -96,6 +100,7 @@ const optionalNormalizedDescriptionSchema = z
 
 export const scorecardCriterionInputSchema = z
   .object({
+    id: z.uuid().optional(),
     name: z.string().trim().min(2, "must be at least 2 characters").max(160),
     description: optionalNormalizedDescriptionSchema,
     weight: z.number().int().min(MIN_REQUIREMENT_WEIGHT).max(MAX_REQUIREMENT_WEIGHT).default(1),
@@ -112,15 +117,74 @@ export const scorecardCriterionInputSchema = z
   });
 export type ScorecardCriterionInput = z.infer<typeof scorecardCriterionInputSchema>;
 
-export const upsertScorecardRequestSchema = z.object({
-  name: z.string().trim().min(2, "must be at least 2 characters").max(160),
-  description: optionalNormalizedDescriptionSchema,
-  criteria: z
-    .array(scorecardCriterionInputSchema)
-    .min(1, "at least one criterion is required")
-    .max(MAX_SCORECARD_CRITERIA),
-});
+export const upsertScorecardRequestSchema = z
+  .object({
+    name: z.string().trim().min(2, "must be at least 2 characters").max(160),
+    description: optionalNormalizedDescriptionSchema,
+    criteria: z
+      .array(scorecardCriterionInputSchema)
+      .min(1, "at least one criterion is required")
+      .max(MAX_SCORECARD_CRITERIA),
+  })
+  .refine((val) => hasUniqueRequirementIds(val.criteria), {
+    path: ["criteria"],
+    message: "duplicate criterion ids are not allowed",
+  });
 export type UpsertScorecardRequest = z.infer<typeof upsertScorecardRequestSchema>;
+
+const optionalGuidanceSchema = z
+  .union([z.string(), z.null()])
+  .optional()
+  .transform((value) => {
+    if (value === undefined || value === null) {
+      return null;
+    }
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  })
+  .refine((value) => value === null || value.length <= 500, {
+    message: "must be at most 500 characters",
+  });
+
+export const interviewQuestionInputSchema = z.object({
+  promptText: z.string().trim().min(5, "must be at least 5 characters").max(1000),
+  guidanceText: optionalGuidanceSchema,
+  maxAnswerSeconds: z
+    .number()
+    .int()
+    .min(MIN_ANSWER_SECONDS)
+    .max(MAX_ANSWER_SECONDS)
+    .default(DEFAULT_ANSWER_SECONDS),
+  criterionId: z
+    .union([z.uuid(), z.null()])
+    .optional()
+    .transform((value) => value ?? null),
+});
+export type InterviewQuestionInput = z.infer<typeof interviewQuestionInputSchema>;
+
+export const upsertInterviewQuestionsRequestSchema = z.object({
+  questions: z.array(interviewQuestionInputSchema).max(MAX_INTERVIEW_QUESTIONS),
+});
+export type UpsertInterviewQuestionsRequest = z.infer<typeof upsertInterviewQuestionsRequestSchema>;
+
+export const interviewQuestionItemSchema = z.strictObject({
+  id: z.uuid(),
+  promptText: z.string(),
+  guidanceText: z.string().nullable(),
+  maxAnswerSeconds: z.number().int(),
+  position: z.number().int(),
+  criterionId: z.uuid().nullable(),
+  createdAt: z.iso.datetime(),
+});
+export type InterviewQuestionItem = z.infer<typeof interviewQuestionItemSchema>;
+
+export const interviewQuestionsResponseSchema = z.strictObject({
+  scorecardId: z.uuid().nullable(),
+  version: z.number().int().nullable(),
+  isLocked: z.boolean(),
+  questions: z.array(interviewQuestionItemSchema),
+});
+export type InterviewQuestionsResponse = z.infer<typeof interviewQuestionsResponseSchema>;
 
 export const jobRequirementItemSchema = z.strictObject({
   id: z.uuid(),
@@ -153,6 +217,7 @@ export const scorecardDetailSchema = z.strictObject({
   isLocked: z.boolean(),
   createdAt: z.iso.datetime(),
   criteria: z.array(scorecardCriterionItemSchema),
+  questions: z.array(interviewQuestionItemSchema),
 });
 export type ScorecardDetail = z.infer<typeof scorecardDetailSchema>;
 
