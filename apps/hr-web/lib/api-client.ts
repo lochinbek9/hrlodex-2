@@ -13,7 +13,14 @@ export interface ApiError {
   fields: Record<string, string>;
 }
 
-export type ApiContext = "login" | "register" | "invite" | "default";
+export type ApiContext =
+  | "login"
+  | "register"
+  | "invite"
+  | "member-manage"
+  | "invite-create"
+  | "invite-revoke"
+  | "default";
 
 interface ErrorBody {
   message?: unknown;
@@ -52,12 +59,34 @@ export function describeApiError(status: number, body: unknown, context: ApiCont
     return { message: context === "login" ? "Email yoki parol noto'g'ri." : "Tizimga qayta kiring.", fields };
   }
   if (status === 403) {
-    return { message: context === "invite" ? "Bu taklif boshqa email uchun yuborilgan." : "Bu amal uchun ruxsat yo'q.", fields };
+    if (context === "invite") return { message: "Bu taklif boshqa email uchun yuborilgan.", fields };
+    if (context === "member-manage") return { message: "Bu a'zoni boshqarish yoki ushbu rolni berish uchun ruxsat yo'q.", fields };
+    if (context === "invite-create") return { message: "Ushbu rol bilan taklif yuborish uchun ruxsat yo'q.", fields };
+    if (context === "invite-revoke") return { message: "Ushbu taklifni bekor qilish uchun ruxsat yo'q.", fields };
+    return { message: "Bu amal uchun ruxsat yo'q.", fields };
   }
-  if (status === 404) return { message: "Topilmadi.", fields };
+  if (status === 404) {
+    if (context === "member-manage") return { message: "A'zo topilmadi yoki allaqachon o'chirilgan.", fields };
+    if (context === "invite-revoke") return { message: "Taklif topilmadi.", fields };
+    return { message: "Topilmadi.", fields };
+  }
   if (status === 409) {
     if (context === "invite") return { message: "Siz allaqachon a'zosiz yoki bu email bilan akkaunt yaratilgan. Kiring va qayta urinib ko'ring.", fields };
-    return { message: context === "register" ? "Bu email bilan akkaunt allaqachon mavjud." : "Ziddiyat: bu yozuv allaqachon mavjud.", fields };
+    if (context === "register") return { message: "Bu email bilan akkaunt allaqachon mavjud.", fields };
+    if (context === "member-manage") return { message: "Tashkilotda kamida bitta egasi (OWNER) qolishi shart.", fields };
+    if (context === "invite-create") {
+      if (typeof parsed.message === "string" && parsed.message.toLowerCase().includes("already a member")) {
+        return { message: "Bu email egasi allaqachon tashkilot a'zosi.", fields };
+      }
+      if (typeof parsed.message === "string" && parsed.message.toLowerCase().includes("pending invitation")) {
+        return { message: "Bu email uchun faol taklif allaqachon mavjud.", fields };
+      }
+      return { message: "Bu email allaqachon a'zo yoki faol taklifga ega.", fields };
+    }
+    if (context === "invite-revoke") {
+      return { message: "Taklif allaqachon qabul qilingan, bekor qilingan yoki muddati tugagan.", fields };
+    }
+    return { message: "Ziddiyat: bu yozuv allaqachon mavjud.", fields };
   }
   if (status === 429) {
     const minutes = typeof parsed.retryAfterSeconds === "number" ? Math.max(1, Math.ceil(parsed.retryAfterSeconds / 60)) : null;

@@ -38,12 +38,12 @@ const sampleEvent: AuditLogItem = {
 };
 
 describe("1. navigation visibility based on audit.read", () => {
-  it("includes Audit Logs navigation only for OWNER (roles with audit.read)", () => {
-    expect(getWorkspaceNavItems("OWNER").map((i) => i.href)).toEqual(["/", "/audit-logs"]);
-    expect(getWorkspaceNavItems("HR_MANAGER").map((i) => i.href)).toEqual(["/"]);
-    expect(getWorkspaceNavItems("RECRUITER").map((i) => i.href)).toEqual(["/"]);
-    expect(getWorkspaceNavItems("HIRING_MANAGER").map((i) => i.href)).toEqual(["/"]);
-    expect(getWorkspaceNavItems(null).map((i) => i.href)).toEqual(["/"]);
+  it("includes Audit Logs navigation only for roles holding audit.read", () => {
+    expect(getWorkspaceNavItems("OWNER").some((i) => i.href === "/audit-logs")).toBe(true);
+    expect(getWorkspaceNavItems("HR_MANAGER").some((i) => i.href === "/audit-logs")).toBe(false);
+    expect(getWorkspaceNavItems("RECRUITER").some((i) => i.href === "/audit-logs")).toBe(false);
+    expect(getWorkspaceNavItems("HIRING_MANAGER").some((i) => i.href === "/audit-logs")).toBe(false);
+    expect(getWorkspaceNavItems(null).some((i) => i.href === "/audit-logs")).toBe(false);
 
     const ownerMarkup = renderToStaticMarkup(<WorkspaceNav activePath="/" role="OWNER" />);
     expect(ownerMarkup).toContain('href="/audit-logs"');

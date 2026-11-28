@@ -40,4 +40,21 @@ describe("describeApiError", () => {
     expect(describeApiError(403, {}, "invite").message).toBe("Bu taklif boshqa email uchun yuborilgan.");
     expect(describeApiError(401, { code: "login_required" }, "invite").message).toContain("Avval tizimga kiring");
   });
+
+  it("maps member and invitation management 403/404/409 responses to clear Uzbek messages", () => {
+    expect(describeApiError(403, {}, "member-manage").message).toContain("ruxsat yo'q");
+    expect(describeApiError(404, {}, "member-manage").message).toContain("A'zo topilmadi");
+    expect(describeApiError(409, { message: "Organization must retain at least one owner" }, "member-manage").message).toContain(
+      "kamida bitta egasi",
+    );
+    expect(describeApiError(409, { message: "This person is already a member" }, "invite-create").message).toContain(
+      "allaqachon tashkilot a'zosi",
+    );
+    expect(
+      describeApiError(409, { message: "A pending invitation for this email already exists" }, "invite-create").message,
+    ).toContain("faol taklif allaqachon mavjud");
+    expect(describeApiError(409, { message: "Invitation is no longer pending" }, "invite-revoke").message).toContain(
+      "qabul qilingan, bekor qilingan yoki muddati tugagan",
+    );
+  });
 });

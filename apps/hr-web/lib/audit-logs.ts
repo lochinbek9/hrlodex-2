@@ -45,13 +45,16 @@ export const AUDIT_RESULT_LABELS: Record<AuditResult, string> = {
 };
 
 export interface WorkspaceNavItem {
-  href: "/" | "/audit-logs";
+  href: "/" | "/team" | "/audit-logs";
   label: string;
 }
 
-/** Navigation items visible for the active organization's role. */
+/** Navigation items visible for the active organization's role, driven strictly by permission helpers. */
 export function getWorkspaceNavItems(role: MembershipRoleName | null | undefined): WorkspaceNavItem[] {
   const items: WorkspaceNavItem[] = [{ href: "/", label: "Asosiy" }];
+  if (hasPermission(role, "members.read")) {
+    items.push({ href: "/team", label: "Jamoa" });
+  }
   if (hasPermission(role, "audit.read")) {
     items.push({ href: "/audit-logs", label: "Audit jurnali" });
   }
