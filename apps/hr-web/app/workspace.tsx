@@ -6,13 +6,8 @@ import { Card, CardDescription, CardTitle } from "@hrlodex/ui/card";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { apiRequest } from "../lib/api-client";
-
-const ROLE_LABELS: Record<string, string> = {
-  OWNER: "Egasi",
-  HR_MANAGER: "HR menejer",
-  RECRUITER: "Rekruter",
-  HIRING_MANAGER: "Bo'lim rahbari",
-};
+import { ROLE_LABELS } from "../lib/audit-logs";
+import { WorkspaceNav } from "./workspace-nav";
 
 /** Signed-in home. Without a valid session the API answers 401 and the user is sent to /login. */
 export function Workspace() {
@@ -65,6 +60,7 @@ export function Workspace() {
           Chiqish
         </Button>
       </div>
+      <WorkspaceNav activePath="/" role={me.activeOrganization?.role ?? null} />
       <Card>
         <CardTitle>Faol tashkilot</CardTitle>
         <CardDescription>

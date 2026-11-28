@@ -71,7 +71,7 @@ export function describeApiError(status: number, body: unknown, context: ApiCont
 
 export async function apiRequest<T>(
   path: string,
-  options: { method?: string; body?: unknown; context?: ApiContext } = {},
+  options: { method?: string; body?: unknown; context?: ApiContext; signal?: AbortSignal } = {},
 ): Promise<ApiResult<T>> {
   let response: Response;
   try {
@@ -81,6 +81,7 @@ export async function apiRequest<T>(
       headers: options.body === undefined ? undefined : { "content-type": "application/json" },
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       cache: "no-store",
+      signal: options.signal,
     });
   } catch {
     return { ok: false, status: 0, error: describeApiError(0, null, options.context) };
